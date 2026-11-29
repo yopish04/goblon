@@ -283,12 +283,20 @@ pub enum Role {
 }
 
 /// a spot colour in a simulated / index separation: the design pixels close to `rgb`
-/// (within `tol`, ΔE) print solid in `ink` (default `rgb`) on their own film, on a
-/// solid underbase, and the other films leave them out. For logos and lettering that
-/// must not be screened. `area`: only inside the brush / "Lindungi teks" mask
+/// (or to one of `samples`, within `tol`, ΔE) print solid in `ink` (default `rgb`) on
+/// their own film, on a solid underbase, and the other films leave them out. For logos
+/// and lettering that must not be screened. `area`: only inside the "Lindungi teks"
+/// mask. `range`: colour range only (every matching pixel, like Select > Color Range),
+/// else only areas with a sharp edge. The spot brush (`Prepared::spot_edit`) adds and
+/// removes pixels by hand
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpotLayer {
     pub rgb: [u8; 3],
+    /// more sample colours of the same spot (shift-click in a colour range)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<[u8; 3]>,
+    #[serde(default)]
+    pub range: bool,
     #[serde(default)]
     pub ink: Option<[u8; 3]>,
     #[serde(default = "default_spot_tol")]
@@ -1704,8 +1712,11 @@ fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
     }
     let (w, h) = (p.w, p.h);
     let spots = &spots[..spots.len().min(250)];
-    let labs: Vec<[f32; 3]> = spots.iter().map(|s| oklab(s.rgb.map(|v| lin(v as f32 / 255.0)))).collect();
+    let to_lab = |c: [u8; 3]| oklab(c.map(|v| lin(v as f32 / 255.0)));
+    // every sample colour of each spot
+    let labs: Vec<Vec<[f32; 3]>> = spots.iter().map(|s| std::iter::once(s.rgb).chain(s.samples.iter().copied().take(16)).map(to_lab).collect()).collect();
     let lab_at = |q: usize| oklab([p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]].map(lin));
+    let near = |c: [f32; 3], j: usize| labs[j].iter().map(|l| dist2(c, *l)).fold(f32::MAX, f32::min).sqrt() * 100.0;
     let mask = p.solid.as_deref();
     let mut m: Vec<u8> = (0..w * h)
         .into_par_iter()
@@ -1719,7 +1730,7 @@ fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
                 if sl.area && !mask.is_some_and(|m| m[q] >= 0.5) {
                     continue;
                 }
-                let d = dist2(c, labs[j]).sqrt() * 100.0;
+                let d = near(c, j);
                 if d <= sl.tol && d < best.0 {
                     best = (d, j as u8 + 1);
                 }
@@ -1751,17 +1762,27 @@ fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
                     let sharp = (2..=4).any(|k| {
                         let (ox, oy) = ((x as i64 + k * dx).clamp(0, w as i64 - 1) as usize, (y as i64 + k * dy).clamp(0, h as i64 - 1) as usize);
                         let o = oy * w + ox;
-                        p.alpha[o] < 0.5 || dist2(lab_at(o), labs[j]).sqrt() * 100.0 >= step
+                        p.alpha[o] < 0.5 || near(lab_at(o), j) >= step
                     });
                     border[l].0 += 1;
                     border[l].1 += sharp as u32;
                 }
             }
         }
-        let keep: Vec<bool> = (0..sizes.len()).map(|l| l > 0 && sizes[l] >= 3 && (sl.area || border[l].1 * 2 >= border[l].0)).collect();
+        let keep: Vec<bool> = (0..sizes.len()).map(|l| l > 0 && sizes[l] >= 3 && (sl.area || sl.range || border[l].1 * 2 >= border[l].0)).collect();
         m.par_iter_mut().zip(lab.par_iter()).for_each(|(v, &l)| {
             if *v == id && !keep[l as usize] {
                 *v = 0;
+            }
+        });
+    }
+    // the spot brush: added pixels in their layer, removed ones in none
+    if let Some(e) = p.spot_edit.as_deref() {
+        m.par_iter_mut().zip(e.par_iter()).zip(p.alpha.par_iter()).for_each(|((v, &e), &a)| {
+            if e == 255 {
+                *v = 0;
+            } else if e > 0 && (e as usize) <= spots.len() && a >= 0.5 {
+                *v = e;
             }
         });
     }
@@ -1781,7 +1802,7 @@ fn without_spots(p: &Prepared, sp: &[u8]) -> Prepared {
             alpha.push(if sp[q] > 0 { 0.0 } else { p.alpha[q] });
         }
     }
-    Prepared { w, h, pre_w: w, src_box: p.src_box, rgb, alpha, bg: None, bg_used: None, solid: None }
+    Prepared { w, h, pre_w: w, src_box: p.src_box, rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None }
 }
 
 /// the flat colours of a design (areas of one colour: logos, lettering, blocks), most
@@ -2205,6 +2226,43 @@ fn simulate(m: &Model, films: &[Film], w: usize, h: usize) -> Vec<u8> {
             }
             let col = m.mix(u, &c);
             let o = &mut row[x * 4..x * 4 + 4];
+            for ch in 0..3 {
+                o[ch] = u8c(gam(col[ch]));
+            }
+            o[3] = 255;
+        }
+    });
+    out
+}
+
+/// the print of some films only (`visible`, film order; missing = shown) for the box
+/// x0..x1, y0..y1 of the print, RGBA8 (alpha 0 where nothing prints): the separation's
+/// layers switched on / off, like channels
+pub fn simulate_visible(films: &[Film], visible: &[bool], shirt: [f32; 3], x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+    let Some(w) = films.first().map(|f| f.bits.w) else { return Vec::new() };
+    let base_i = films.iter().position(|f| f.role == Role::Underbase);
+    let tops: Vec<usize> = (0..films.len()).filter(|&i| Some(i) != base_i).collect();
+    let inks: Vec<Ink> = tops.iter().map(|&i| films[i].ink).collect();
+    let base_after = base_i.map_or(0, |b| tops.iter().filter(|&&i| i < b).count());
+    let m = Model::new(shirt, base_i.map(|b| films[b].ink.opacity), &inks, base_after);
+    let on = |i: usize| visible.get(i).copied().unwrap_or(true);
+    let (tw, th) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let mut out = vec![0u8; tw * th * 4];
+    out.par_chunks_mut((tw * 4).max(1)).enumerate().for_each(|(ty, row)| {
+        let mut c = vec![0f32; tops.len()];
+        for tx in 0..tw {
+            let q = (y0 + ty) * w + x0 + tx;
+            let u = base_i.map_or(0.0, |b| (on(b) && films[b].bits.get(q)) as u8 as f32);
+            let mut any = u > 0.0;
+            for (k, &i) in tops.iter().enumerate() {
+                c[k] = (on(i) && films[i].bits.get(q)) as u8 as f32;
+                any |= c[k] > 0.0;
+            }
+            if !any {
+                continue;
+            }
+            let col = m.mix(u, &c);
+            let o = &mut row[tx * 4..tx * 4 + 4];
             for ch in 0..3 {
                 o[ch] = u8c(gam(col[ch]));
             }

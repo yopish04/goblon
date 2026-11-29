@@ -85,8 +85,8 @@ fn bands_equal_the_full_render_and_strokes_add_or_remove_text() {
     j.width_cm = Some(11.0); // resized: the mask is resized with the print
     j.erase = vec![
         // the disc becomes "text", the first letter not
-        Stroke { mode: BrushMode::Teks, r: 60.0, pts: vec![[650.0, 470.0]] },
-        Stroke { mode: BrushMode::BukanTeks, r: 45.0, pts: vec![[110.0, 130.0]] },
+        Stroke { mode: BrushMode::Teks, r: 60.0, pts: vec![[650.0, 470.0]], layer: None },
+        Stroke { mode: BrushMode::BukanTeks, r: 45.0, pts: vec![[110.0, 130.0]], layer: None },
     ];
     let full = run_text(&src, &j, Some(&map));
     let prep = prepare_source_text(&src, &j, Some(&map));

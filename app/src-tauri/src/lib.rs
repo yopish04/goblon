@@ -1434,6 +1434,32 @@ struct SepJob {
     preview_overview: (Vec<u8>, usize, usize),
     lpi: f64,
     angle: f64,
+    /// shirt colour (sRGB 0..1), for the print of some films only
+    shirt: [f32; 3],
+}
+
+/// "sepv:1011..": the films shown (one digit per film), None for other kinds
+fn visible_of(kind: &str, n: usize) -> Option<Vec<bool>> {
+    let m = kind.strip_prefix("sepv:")?;
+    Some((0..n).map(|i| m.as_bytes().get(i) != Some(&b'0')).collect())
+}
+
+/// the simulated print of the visible films, box-averaged f x f, simulated in bands
+/// of rows (a whole 600 DPI print at once would need too much memory)
+fn visible_box(sj: &SepJob, vis: &[bool], x0: usize, y0: usize, tw: usize, th: usize, f: usize) -> Vec<u8> {
+    let (pw, ph) = (sj.plan.w, sj.plan.h);
+    let mut out = vec![0u8; tw * th * 4];
+    for ty0 in (0..th).step_by(64) {
+        let ty1 = (ty0 + 64).min(th);
+        let (ya, yb) = (y0 + ty0 * f, (y0 + ty1 * f).min(ph));
+        let (xa, xb) = (x0, (x0 + tw * f).min(pw));
+        if yb <= ya || xb <= xa {
+            continue;
+        }
+        let img = io::Rgba8 { w: xb - xa, h: yb - ya, px: sablon::simulate_visible(&sj.films, vis, sj.shirt, xa, ya, xb, yb), has_alpha: true };
+        out[ty0 * tw * 4..ty1 * tw * 4].copy_from_slice(&box_rgba8(&img, 0, 0, tw, ty1 - ty0, f));
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -1510,7 +1536,7 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
         }
         let plan = Plan::from_arc(prep.clone(), w, h, job.settings.clone());
         let (rgb, alpha) = plan.prepared(0, 0, w, h);
-        let full = Prepared { w, h, pre_w: prep.pre_w, src_box: prep.src_box, rgb, alpha, bg: prep.bg, bg_used: prep.bg_used, solid: plan.solid(0, 0, w, h) };
+        let full = Prepared { w, h, pre_w: prep.pre_w, src_box: prep.src_box, rgb, alpha, bg: prep.bg, bg_used: prep.bg_used, solid: plan.solid(0, 0, w, h), spot_edit: plan.spot_edit(0, 0, w, h) };
         let r = sablon::separate(&full, &plan.settings, &sep);
         drop(full);
         let preview = io::Rgba8 { w, h, px: r.preview, has_alpha: true };
@@ -1522,7 +1548,8 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
             .iter()
             .map(|fm| FilmInfo { role: fm.role, rgb: fm.ink.rgb, opacity: fm.ink.opacity, coverage: fm.bits.coverage(), src: fm.src, angle: fm.angle, inverted: fm.inverted })
             .collect();
-        let job = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle };
+        let shirt = sablon::shirt_rgb(&job.settings.shirt);
+        let job = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt };
         Ok(Some((job, infos, r.inks, r.base_after, r.delta_e, r.flat_colors, prep)))
     })
     .await
@@ -1600,6 +1627,13 @@ fn sep_overview(kind: String, state: State<'_>) -> Result<tauri::ipc::Response, 
             let (ref px, w, h) = *sj.source_overview;
             Ok(raw(w, h, sj.gen, true, px))
         }
+        k if k.starts_with("sepv:") => {
+            let vis = visible_of(k, sj.films.len()).unwrap_or_default();
+            let (w, h) = (sj.plan.w, sj.plan.h);
+            let f = w.max(h).div_ceil(OVERVIEW_MAX).max(1);
+            let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
+            Ok(raw(ow, oh, sj.gen, true, &visible_box(&sj, &vis, 0, 0, ow, oh, f)))
+        }
         k => {
             let i: usize = k.strip_prefix("film").and_then(|v| v.parse().ok()).ok_or("kind")?;
             let film = sj.films.get(i).ok_or("film")?;
@@ -1631,6 +1665,10 @@ async fn sep_tile(kind: String, level: u32, tx: usize, ty: usize, state: State<'
             let _one = (level > 0).then(|| SOURCE_TILE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
             let (c, a) = sj.plan.prepared(x0, y0, x1, y1);
             raw(tw, th, sj.gen, true, &box_tone(&c, &a, x1 - x0, y1 - y0, 0, 0, tw, th, f))
+        }
+        k if k.starts_with("sepv:") => {
+            let vis = visible_of(k, sj.films.len()).unwrap_or_default();
+            raw(tw, th, sj.gen, true, &visible_box(&sj, &vis, x0, y0, tw, th, f))
         }
         k => match k.strip_prefix("film").and_then(|v| v.parse::<usize>().ok()).and_then(|i| sj.films.get(i)) {
             Some(film) => raw(tw, th, sj.gen, true, &box_film(&film.bits, x0, y0, tw, th, f)),

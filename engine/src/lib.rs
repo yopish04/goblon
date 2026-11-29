@@ -91,6 +91,9 @@ pub struct Prepared {
     pub bg_used: Option<(f32, bool)>,
     /// "Lindungi teks": 1 = print solid (lettering), per pixel; None = off / no text
     pub solid: Option<Vec<f32>>,
+    /// sablon spot brush, per pixel: 0 = nothing, j + 1 = in spot layer j (forced),
+    /// 255 = in no spot layer (removed); None = no spot strokes
+    pub spot_edit: Option<Vec<u8>>,
 }
 
 pub struct Output {
@@ -110,12 +113,16 @@ fn crop(p: &Prepared, b: [usize; 4]) -> Prepared {
     let mut rgb = Vec::with_capacity(w * h * 3);
     let mut alpha = Vec::with_capacity(w * h);
     let mut solid = p.solid.as_ref().map(|_| Vec::with_capacity(w * h));
+    let mut spot_edit = p.spot_edit.as_ref().map(|_| Vec::with_capacity(w * h));
     for y in y0..y0 + h {
         for x in x0..x0 + w {
             let q = y * p.w + x;
             rgb.extend_from_slice(&p.rgb[q * 3..q * 3 + 3]);
             alpha.push(p.alpha[q]);
             if let (Some(d), Some(s)) = (solid.as_mut(), p.solid.as_ref()) {
+                d.push(s[q]);
+            }
+            if let (Some(d), Some(s)) = (spot_edit.as_mut(), p.spot_edit.as_ref()) {
                 d.push(s[q]);
             }
         }
@@ -130,6 +137,7 @@ fn crop(p: &Prepared, b: [usize; 4]) -> Prepared {
         bg: p.bg,
         bg_used: p.bg_used,
         solid,
+        spot_edit,
     }
 }
 
@@ -181,6 +189,7 @@ pub fn prepare_source_text(src: &io::Loaded, job: &Job, text: Option<&text::Text
         bg: None,
         bg_used: None,
         solid: None,
+        spot_edit: None,
     };
     let auto_bg = job.remove_bg == BgMode::Otomatis && auto_removes_bg(src, job.settings.shirt);
     if job.remove_bg == BgMode::Warna || auto_bg {
@@ -200,6 +209,7 @@ pub fn prepare_source_text(src: &io::Loaded, job: &Job, text: Option<&text::Text
             bg: Some(r.bg),
             bg_used: Some((prm.tolerance, prm.pockets)),
             solid: None,
+            spot_edit: None,
         };
     }
     if !job.erase.is_empty() {
@@ -215,6 +225,11 @@ pub fn prepare_source_text(src: &io::Loaded, job: &Job, text: Option<&text::Text
             p.solid = Some(m);
         }
     }
+    if job.erase.iter().any(|st| erase::is_spot(st.mode)) {
+        let mut m = vec![0u8; p.w * p.h];
+        erase::apply_spot(&mut m, p.w, p.h, &job.erase);
+        p.spot_edit = Some(m);
+    }
     if let Some(b) = job.crop {
         p = crop(&p, b);
     }
@@ -228,7 +243,12 @@ pub fn prepare_source_text(src: &io::Loaded, job: &Job, text: Option<&text::Text
     if job.mirror || job.rotate % 360 != 0 {
         let (rgb, alpha, w, h) = resize::orient(&p.rgb, &p.alpha, p.w, p.h, job.rotate, job.mirror);
         let solid = p.solid.as_ref().map(|s| resize::orient_plane(s, p.w, p.h, job.rotate, job.mirror));
-        p = Prepared { w, h, pre_w: w, rgb, alpha, solid, ..p };
+        // a label plane: orient as floats (an exact permutation) and back
+        let spot_edit = p.spot_edit.as_ref().map(|s| {
+            let f: Vec<f32> = s.iter().map(|&v| v as f32).collect();
+            resize::orient_plane(&f, p.w, p.h, job.rotate, job.mirror).into_iter().map(|v| v.round() as u8).collect()
+        });
+        p = Prepared { w, h, pre_w: w, rgb, alpha, solid, spot_edit, ..p };
     }
     p
 }
@@ -245,6 +265,18 @@ pub fn prepare_text(src: &io::Loaded, job: &Job, text: Option<&text::TextMap>) -
     if ow != p.w || oh != p.h {
         let (rgb, alpha) = resize::premul_resize_with(&p.rgb, &p.alpha, p.w, p.h, ow, oh, job.settings.resample);
         let solid = p.solid.as_ref().map(|s| resize::resize_plane(s, p.w, p.h, ow, oh, job.settings.resample));
+        // labels: nearest neighbour
+        let spot_edit = p.spot_edit.as_ref().map(|s| {
+            let mut o = vec![0u8; ow * oh];
+            for y in 0..oh {
+                let sy = ((y as f64 + 0.5) * p.h as f64 / oh as f64) as usize;
+                for x in 0..ow {
+                    let sx = ((x as f64 + 0.5) * p.w as f64 / ow as f64) as usize;
+                    o[y * ow + x] = s[sy.min(p.h - 1) * p.w + sx.min(p.w - 1)];
+                }
+            }
+            o
+        });
         return Prepared {
             w: ow,
             h: oh,
@@ -255,6 +287,7 @@ pub fn prepare_text(src: &io::Loaded, job: &Job, text: Option<&text::TextMap>) -
             bg: p.bg,
             bg_used: p.bg_used,
             solid,
+            spot_edit,
         };
     }
     p

@@ -386,7 +386,7 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
       ctx.lineCap = 'round'
       ctx.lineJoin = 'round'
       for (const st of strokeList) {
-        const col = { hapus: 'rgba(255,70,70,.55)', kembalikan: 'rgba(80,220,140,.55)', teks: 'rgba(70,150,255,.5)', 'bukan-teks': 'rgba(255,170,40,.5)' }[st.mode] || 'rgba(255,70,70,.55)'
+        const col = { hapus: 'rgba(255,70,70,.55)', kembalikan: 'rgba(80,220,140,.55)', teks: 'rgba(70,150,255,.5)', 'bukan-teks': 'rgba(255,170,40,.5)', 'spot-tambah': 'rgba(60,230,200,.5)', 'spot-hapus': 'rgba(230,60,200,.5)' }[st.mode] || 'rgba(255,70,70,.55)'
         ctx.strokeStyle = col
         ctx.fillStyle = col
         ctx.lineWidth = Math.max(1, 2 * st.r * z)

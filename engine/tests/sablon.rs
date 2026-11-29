@@ -30,7 +30,7 @@ fn design() -> Prepared {
             rgb[q * 3..q * 3 + 3].copy_from_slice(&c);
         }
     }
-    Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None }
+    Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None }
 }
 
 fn settings(shirt: Shirt) -> Settings {
@@ -154,7 +154,7 @@ fn gradients_print_without_bands() {
             }
         }
     }
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb: rgb.clone(), alpha: vec![1.0; w * h], bg: None, bg_used: None, solid: None };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb: rgb.clone(), alpha: vec![1.0; w * h], bg: None, bg_used: None, solid: None, spot_edit: None };
     let r = separate(&p, &settings(Shirt::Hitam), &SepSettings { colors: 5, ..Default::default() });
     // design vs simulated print, averaged over 12 x 12 px blocks (two 55 LPI cells at 300 dpi)
     let b = 12;
@@ -376,7 +376,7 @@ fn max_white_dot_keeps_light_gradients_dotted() {
             rgb[q * 3..q * 3 + 3].copy_from_slice(&c);
         }
     }
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None };
     let base_share = |r: &studiozea_engine::sablon::Separation, x0: usize, x1: usize, y0: usize, y1: usize| {
         let f = r.films.iter().find(|f| f.role == Role::Underbase).unwrap();
         let mut n = 0;
@@ -405,7 +405,7 @@ fn max_white_dot_keeps_light_gradients_dotted() {
 #[test]
 fn muted_design_keeps_its_accent_colour() {
     let src = studiozea_engine::io::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/muted_photo_colours.png")).unwrap();
-    let p = Prepared { w: src.w, h: src.h, pre_w: src.w, src_box: [0, 0, src.w, src.h], rgb: src.rgb, alpha: vec![1.0; src.w * src.h], bg: None, bg_used: None, solid: None };
+    let p = Prepared { w: src.w, h: src.h, pre_w: src.w, src_box: [0, 0, src.w, src.h], rgb: src.rgb, alpha: vec![1.0; src.w * src.h], bg: None, bg_used: None, solid: None, spot_edit: None };
     for strong in [false, true] {
         let inks = studiozea_engine::sablon::auto_inks_with(&p, [0.0; 3], 6, true, strong);
         let rgb: Vec<[u8; 3]> = inks.iter().map(|i| i.rgb).collect();
@@ -440,7 +440,7 @@ fn fixed_inks_on_muted_colours_use_printable_dots() {
             rgb[q * 3..q * 3 + 3].copy_from_slice(&c);
         }
     }
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None };
     let sep = SepSettings { ink_set: InkSet::Dasar, lpi: 35.0, angle: 22.5, ..Default::default() };
     let r = separate(&p, &settings(Shirt::Hitam), &sep);
     println!("dE {:.2}", r.delta_e);
@@ -462,7 +462,7 @@ fn coloured_shirt_keeps_a_black_ink() {
             rgb[q * 3..q * 3 + 3].copy_from_slice(&c);
         }
     }
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None };
     let red_shirt = [0.75, 0.1, 0.12];
     let inks = auto_inks(&p, red_shirt, 4, true);
     let rgb: Vec<[u8; 3]> = inks.iter().map(|i| i.rgb).collect();
@@ -475,7 +475,7 @@ fn coloured_shirt_keeps_a_black_ink() {
 #[test]
 fn all_white_design_on_black_does_not_crash() {
     let (w, h) = (120, 80);
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb: vec![1.0; w * h * 3], alpha: vec![1.0; w * h], bg: None, bg_used: None, solid: None };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb: vec![1.0; w * h * 3], alpha: vec![1.0; w * h], bg: None, bg_used: None, solid: None, spot_edit: None };
     let inks = auto_inks(&p, [0.0; 3], 4, true);
     assert!(inks.iter().all(|i| i.rgb == [255, 255, 255]) && !inks.is_empty(), "{:?}", inks.iter().map(|i| i.rgb).collect::<Vec<_>>());
     let r = separate(&p, &settings(Shirt::Hitam), &SepSettings { colors: 4, ..Default::default() });
@@ -550,7 +550,7 @@ fn catalogue_spot_on_a_flat_design() {
             rgb[q * 3..q * 3 + 3].copy_from_slice(&c);
         }
     }
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None };
     let r = separate(&p, &settings(Shirt::Hitam), &katalog_sep(Method::Spot));
     let rgb: Vec<[u8; 3]> = r.inks.iter().map(|i| i.rgb).collect();
     println!("{rgb:?} dE {:.2}", r.delta_e);
@@ -578,7 +578,7 @@ fn catalogue_spot_black_shirt_and_empty_catalogue() {
             rgb[q * 3..q * 3 + 3].copy_from_slice(&c);
         }
     }
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None };
     let r = separate(&p, &settings(Shirt::Hitam), &katalog_sep(Method::Spot));
     let rgb: Vec<[u8; 3]> = r.inks.iter().map(|i| i.rgb).collect();
     println!("{rgb:?}");
@@ -615,7 +615,7 @@ fn spot_layer_prints_solid_on_its_own_film() {
     use studiozea_engine::sablon::SpotLayer;
     let p = design();
     let red = [217, 20, 20];
-    let sep = SepSettings { spots: vec![SpotLayer { rgb: red, ink: Some([0xda, 0x29, 0x1c]), tol: 10.0, area: false }], lpi: 35.0, angle: 22.5, ..Default::default() };
+    let sep = SepSettings { spots: vec![SpotLayer { rgb: red, samples: Vec::new(), range: false, ink: Some([0xda, 0x29, 0x1c]), tol: 10.0, area: false }], lpi: 35.0, angle: 22.5, ..Default::default() };
     let r = separate(&p, &settings(Shirt::Hitam), &sep);
     let roles: Vec<(Role, [u8; 3])> = r.films.iter().map(|f| (f.role, f.ink.rgb)).collect();
     println!("{roles:?} dE {:.2}", r.delta_e);
@@ -705,8 +705,8 @@ fn spot_layer_takes_thin_lettering_not_photo_gradients() {
             put(x, y);
         }
     }
-    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None };
-    let sep = SepSettings { spots: vec![SpotLayer { rgb: [224, 59, 46], ink: None, tol: 10.0, area: false }], lpi: 35.0, angle: 22.5, ..Default::default() };
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None };
+    let sep = SepSettings { spots: vec![SpotLayer { rgb: [224, 59, 46], samples: Vec::new(), range: false, ink: None, tol: 10.0, area: false }], lpi: 35.0, angle: 22.5, ..Default::default() };
     let r = separate(&p, &settings(Shirt::Hitam), &sep);
     let spot = r.films.iter().find(|f| f.role == Role::Spot).expect("a spot film");
     assert!((20..200).all(|x| spot.bits.get(20 * w + x)), "1 px line");
@@ -714,4 +714,71 @@ fn spot_layer_takes_thin_lettering_not_photo_gradients() {
     assert!((55..85).all(|y| (155..245).all(|x| spot.bits.get(y * w + x))), "block");
     let in_photo = (105..200).flat_map(|y| (0..w).map(move |x| y * w + x)).filter(|&q| spot.bits.get(q)).count();
     assert_eq!(in_photo, 0, "the gradient stays screened");
+}
+
+/// colour range: every pixel of the colour (also in a gradient) is spot; the spot brush
+/// takes parts out (removed) and puts parts in (forced); simulate_visible shows only the
+/// films switched on
+#[test]
+fn spot_colour_range_brush_and_visible_films() {
+    use studiozea_engine::sablon::{simulate_visible, SpotLayer};
+    let (w, h) = (200, 120);
+    let mut rgb = vec![0f32; w * h * 3];
+    let alpha = vec![1f32; w * h];
+    let red = [0.88f32, 0.23, 0.18];
+    for y in 0..h {
+        for x in 0..w {
+            let q = y * w + x;
+            // left: the spot red, flat; right: a gradient through the same red
+            let c = if x < 100 {
+                red
+            } else {
+                let t = (x - 100) as f32 / 99.0;
+                // a soft photo-like rise to the red and back (about 1 ΔE per pixel)
+                let k = (-(t - 0.5) * (t - 0.5) / 0.06).exp();
+                [0.2 * (1.0 - k) + red[0] * k, 0.6 * (1.0 - k) + red[1] * k, 0.3 * (1.0 - k) + red[2] * k]
+            };
+            rgb[q * 3..q * 3 + 3].copy_from_slice(&c);
+        }
+    }
+    let spot = |range| SpotLayer { rgb: [224, 59, 46], samples: Vec::new(), range, ink: None, tol: 10.0, area: false };
+    let sep = |range| SepSettings { spots: vec![spot(range)], lpi: 35.0, angle: 22.5, ..Default::default() };
+    let mut p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None, spot_edit: None };
+    let film = |r: &studiozea_engine::sablon::Separation| r.films.iter().find(|f| f.role == Role::Spot).map(|f| f.bits.clone());
+    let at = |b: &studiozea_engine::sablon::Bits, x: usize, y: usize| b.get(y * w + x);
+    // auto: the gradient is not spot; range: its red middle is
+    let auto = film(&separate(&p, &settings(Shirt::Hitam), &sep(false))).unwrap();
+    println!("auto: flat {} gradient {}", at(&auto, 50, 60), at(&auto, 150, 60));
+    assert!(at(&auto, 50, 60) && !at(&auto, 150, 60));
+    let range = film(&separate(&p, &settings(Shirt::Hitam), &sep(true))).unwrap();
+    assert!(at(&range, 50, 60) && at(&range, 150, 60), "colour range takes the gradient's red");
+    // the brush: remove the gradient part (255), force a green part of it into the spot (1)
+    let mut e = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 120..200 {
+            e[y * w + x] = 255;
+        }
+    }
+    for y in 10..20 {
+        for x in 100..110 {
+            e[y * w + x] = 1;
+        }
+    }
+    p.spot_edit = Some(e);
+    let r = separate(&p, &settings(Shirt::Hitam), &sep(true));
+    let b = film(&r).unwrap();
+    assert!(!at(&b, 150, 60), "removed with the brush");
+    assert!(at(&b, 104, 15), "added with the brush");
+    assert!(at(&b, 50, 60));
+    // layers on / off: only the spot film shown -> red where the spot is, nothing elsewhere
+    let vis: Vec<bool> = r.films.iter().map(|f| f.role == Role::Spot).collect();
+    let px = simulate_visible(&r.films, &vis, [0.0; 3], 0, 0, w, h);
+    let q = 60 * w + 50;
+    assert_eq!(px[q * 4 + 3], 255);
+    assert!(px[q * 4] > 150 && px[q * 4 + 1] < 100, "spot red: {:?}", &px[q * 4..q * 4 + 3]);
+    let q = 60 * w + 150;
+    assert_eq!(px[q * 4 + 3], 0, "the screened colours are hidden");
+    // all on = the separation's own preview
+    let all = simulate_visible(&r.films, &[], [0.0; 3], 0, 0, w, h);
+    assert_eq!(all, r.preview);
 }

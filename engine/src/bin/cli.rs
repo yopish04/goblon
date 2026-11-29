@@ -158,8 +158,9 @@ struct Args {
     #[arg(long)]
     palet_tambahan: Option<PathBuf>,
     /// with --sablon: a spot colour printed solid on its own film, "#RRGGBB" with
-    /// optional ":tolerance" (ΔE, default 10), ":#RRGGBB" ink and ":kuas" (only in the
-    /// "Lindungi teks" mask); repeat for more
+    /// optional ":tolerance" (ΔE, default 10), ":#RRGGBB" ink, ":+#RRGGBB" another
+    /// sample colour, ":rentang" (colour range only, no edge rule) and ":kuas" (only
+    /// in the "Lindungi teks" mask); repeat for more
     #[arg(long)]
     spot: Vec<String>,
     /// with --sablon: angle of the white films (underbase, highlight) on their own
@@ -578,10 +579,14 @@ fn hex3(h: &str) -> Option<[u8; 3]> {
 fn parse_spot(v: &str) -> anyhow::Result<studiozea_engine::sablon::SpotLayer> {
     let mut it = v.split(':');
     let rgb = hex3(it.next().unwrap_or("")).ok_or_else(|| anyhow::anyhow!("--spot {v}: colour #RRGGBB expected"))?;
-    let mut sl = studiozea_engine::sablon::SpotLayer { rgb, ink: None, tol: 10.0, area: false };
+    let mut sl = studiozea_engine::sablon::SpotLayer { rgb, samples: Vec::new(), range: false, ink: None, tol: 10.0, area: false };
     for part in it {
         if part == "kuas" {
             sl.area = true;
+        } else if part == "rentang" {
+            sl.range = true;
+        } else if let Some(c) = part.strip_prefix('+').and_then(hex3) {
+            sl.samples.push(c);
         } else if let Some(c) = part.starts_with('#').then(|| hex3(part)).flatten() {
             sl.ink = Some(c);
         } else {

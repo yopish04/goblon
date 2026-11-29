@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import logoMark from './logo-mark.svg'
-import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, rgbHex, hexRgb, okInks, shirtTone, inkSets } from './presets.js'
+import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode } from './presets.js'
 import { BRANDS } from './merek.js'
 import { STD, STD_ID, ALL_ID, allCatalog, inkKind, catalogPalette, inkTitle, inkRef, inkLine, splitLine, findInk, okCatalogs, readXlsx, catalogsFromSheets, hexToRgb8, lab8, nearestIn, brandName, inkShort } from './katalog.js'
 import CanvasViewer from './CanvasViewer.jsx'
@@ -114,6 +114,7 @@ export default function App() {
   const [home, setHome] = useState(true)
   const [rememberMode, setRememberMode] = useState(false)
   const [filmView, setFilmView] = useState(null) // sablon: film index shown, null = simulated print
+  const [hiddenFilms, setHiddenFilms] = useState([]) // sablon: films switched off in the simulated print (indices)
   const [sec, setSec] = useState('gambar') // side panel section of the Desain tab
   const tabRef = useRef(tab)
   tabRef.current = tab
@@ -691,7 +692,12 @@ export default function App() {
   }, [])
   const fetchOrig = useCallback((k, lv, x, y) => fetchTile('orig', lv, x, y), [fetchTile])
   // sablon: the result layer is the simulated print or one film
-  const sepKind = filmView == null ? 'sep' : `film${filmView}`
+  // the simulated print with some films switched off: "sepv:1011.." (one digit per film)
+  const nFilms = res?.sablon ? res.films.length : 0
+  const visHidden = hiddenFilms.filter((i) => i < nFilms)
+  // another number of films: the indices mean other films, show all again
+  useEffect(() => setHiddenFilms([]), [nFilms])
+  const sepKind = filmView != null ? `film${filmView}` : visHidden.length ? `sepv:${Array.from({ length: nFilms }, (_, i) => (visHidden.includes(i) ? 0 : 1)).join('')}` : 'sep'
   const fetchSep = useCallback((k, lv, x, y) => fetchTile(k === 'result' ? sepKind : k, lv, x, y), [fetchTile, sepKind])
   useEffect(() => {
     if (sablon && res?.sablon && sepKind !== 'sep' && !ov[sepKind]) refreshOverview(res.gen, [sepKind])
@@ -755,7 +761,7 @@ export default function App() {
   }
   const addStroke = (pts) => {
     const r2 = (v) => Math.round(v * 100) / 100
-    const stroke = { mode: brush.mode, r: brush.size / 2, pts: pts.map((q) => viewToSrc(q).map(r2)) }
+    const stroke = { mode: brush.mode, r: brush.size / 2, pts: pts.map((q) => viewToSrc(q).map(r2)), ...(brush.mode === 'spot-tambah' ? { layer: brush.layer || 0 } : {}) }
     hist.current.t = 0 // every stroke is its own undo step
     setS((o) => ({ ...o, erase: [...(o.erase || []), stroke] }))
   }
@@ -786,22 +792,37 @@ export default function App() {
   // two brush tools share the brush: the eraser (hapus / kembalikan, Image tab) and the
   // text brush (teks / bukan-teks, Halftone tab, with "Lindungi teks")
   const textTool = isTextMode(brush.mode)
+  const spotTool = isSpotMode(brush.mode)
+  // which tool a stroke belongs to: the eraser, the text brush or the spot brush
+  const toolOf = (m) => (isTextMode(m) ? 'text' : isSpotMode(m) ? 'spot' : 'erase')
   const pickBrush = (text) => {
     if (!img || (text && !textBrushes)) return
     setCropping(false)
-    if (brushOn && textTool === text) {
+    if (brushOn && textTool === text && !spotTool) {
       setBrushOn(false)
       return
     }
-    if (textTool !== text) setBrush((b) => ({ ...b, mode: text ? 'teks' : 'hapus' }))
+    if (textTool !== text || spotTool) setBrush((b) => ({ ...b, mode: text ? 'teks' : 'hapus' }))
+    setBrushOn(true)
+  }
+  // the spot brush for spot layer j: add to it / take out of every spot layer
+  const spotBrush = (j, mode) => {
+    if (!img) return
+    setCropping(false)
+    if (brushOn && brush.mode === mode && (mode === 'spot-hapus' || brush.layer === j)) {
+      setBrushOn(false)
+      return
+    }
+    setBrush((b) => ({ ...b, mode, layer: j }))
     setBrushOn(true)
   }
   const toggleBrush = () => pickBrush(false)
-  const eraserOn = brushOn && !textTool
+  const eraserOn = brushOn && toolOf(brush.mode) === 'erase'
   const textBrushOn = brushOn && textTool
   const textStrokes = s.erase.filter((st) => isTextMode(st.mode)).length
-  const eraseStrokes = s.erase.length - textStrokes
-  const clearStrokes = (text) => set({ erase: s.erase.filter((st) => isTextMode(st.mode) !== text) })
+  const spotStrokes = s.erase.filter((st) => isSpotMode(st.mode)).length
+  const eraseStrokes = s.erase.length - textStrokes - spotStrokes
+  const clearStrokes = (text) => set({ erase: s.erase.filter((st) => toolOf(st.mode) !== (text === 'spot' ? 'spot' : text ? 'text' : 'erase')) })
   // the hatching of the protected areas: while the text brush is on, or when asked for
   const hatch = !sablon && textBrushes && (textBrushOn || showText)
   hatchRef.current = hatch
@@ -1125,20 +1146,29 @@ export default function App() {
       </div>
       {brushView && (
         <div className="toolbar sub">
-          <Icon name={textTool ? 'type' : 'eraser'} />
+          <Icon name={textTool ? 'type' : spotTool ? 'layers' : 'eraser'} />
           <Seg value={brush.mode} onChange={(m) => setBrush((b) => ({ ...b, mode: m }))}
-            options={textTool ? [['teks', L('Teks', 'Text')], ['bukan-teks', L('Bukan teks', 'Not text')]] : [['hapus', L('Hapus', 'Erase')], ['kembalikan', L('Kembalikan', 'Restore')]]} />
+            options={textTool ? [['teks', L('Teks', 'Text')], ['bukan-teks', L('Bukan teks', 'Not text')]]
+              : spotTool ? [['spot-tambah', L('Tambah ke spot', 'Add to spot')], ['spot-hapus', L('Hapus dari spot', 'Remove from spot')]]
+                : [['hapus', L('Hapus', 'Erase')], ['kembalikan', L('Kembalikan', 'Restore')]]} />
+          {spotTool && brush.mode === 'spot-tambah' && s.sepSpots.length > 1 && (
+            <select className="spotpick" value={brush.layer || 0} onChange={(e) => setBrush((b) => ({ ...b, layer: Number(e.target.value) }))} title={L('Ke lapisan spot mana', 'Into which spot layer')}>
+              {s.sepSpots.map((p, j) => <option key={j} value={j}>S{j + 1}</option>)}
+            </select>
+          )}
           <span className="small">{L('Kuas', 'Brush')}</span>
           <input type="range" className="brushsize" min="0" max="1000" value={Math.round((Math.log(brush.size) / Math.log(1000)) * 1000)}
             onChange={(e) => setBrush((b) => ({ ...b, size: Math.max(1, Math.round(Math.exp((Number(e.target.value) / 1000) * Math.log(1000)))) }))} />
           <span className="mono small">{brush.size} px{brushMm}</span>
-          <Help text={(textTool
+          <Help text={(spotTool
+            ? L('Tarik di gambar: Tambah ke spot = bagian ini dicetak padat dengan tinta spot (S1, S2, …) walaupun warnanya tidak masuk rentang; Hapus dari spot = bagian ini kembali dicetak halftone biasa (mis. warna logo yang ikut terpilih di gambar). Coretan tampil berwarna di pratinjau.', 'Drag on the image: Add to spot = this part prints solid in the spot ink (S1, S2, …) even when its colour is outside the range; Remove from spot = this part is screened as usual again (e.g. a logo colour that also got picked in the artwork). Strokes are shown in colour in the preview.')
+            : textTool
             ? L('Tarik di gambar: Teks = bagian ini dicetak sebagai teks (padat atau titik halus, lihat tab Halftone); Bukan teks = halftone biasa lagi. Area teks diberi arsir biru di pratinjau (tidak ikut dicetak).', 'Drag on the image: Text = this part prints as text (solid or fine dots, see the Halftone tab); Not text = normal halftone again. Text areas are hatched blue in the preview (not printed).')
             : L('Tarik di gambar untuk menghapus. Kembalikan = memunculkan lagi piksel asli.', 'Drag on the image to erase. Restore = bring the original pixels back.')) + L(' [ dan ] = ukuran kuas, Esc = selesai, Ctrl Z = batal.', ' [ and ] = brush size, Esc = done, Ctrl Z = undo.')} />
           <span className="grow" />
-          {(textTool ? textStrokes : eraseStrokes) > 0 && (
-            <button className="btn" type="button" onClick={() => clearStrokes(textTool)} title={textTool ? L('Buang semua coretan kuas teks di gambar ini', 'Remove all text brush strokes on this image') : L('Buang semua coretan penghapus di gambar ini', 'Remove all eraser strokes on this image')}>
-              <Icon name="x" /><span>{L('Semua coretan', 'All strokes')} ({textTool ? textStrokes : eraseStrokes})</span>
+          {(spotTool ? spotStrokes : textTool ? textStrokes : eraseStrokes) > 0 && (
+            <button className="btn" type="button" onClick={() => clearStrokes(spotTool ? 'spot' : textTool)} title={spotTool ? L('Buang semua coretan kuas spot di gambar ini', 'Remove all spot brush strokes on this image') : textTool ? L('Buang semua coretan kuas teks di gambar ini', 'Remove all text brush strokes on this image') : L('Buang semua coretan penghapus di gambar ini', 'Remove all eraser strokes on this image')}>
+              <Icon name="x" /><span>{L('Semua coretan', 'All strokes')} ({spotTool ? spotStrokes : textTool ? textStrokes : eraseStrokes})</span>
             </button>
           )}
           <button className="btn" type="button" onClick={() => setBrushOn(false)}>{L('Selesai (Esc)', 'Done (Esc)')}</button>
@@ -1613,6 +1643,11 @@ export default function App() {
   const dE = res?.sablon ? res.delta_e : null
   const dEText = dE == null ? null : dE < 3 ? L('sangat mirip', 'very close') : dE < 6 ? L('mirip', 'close') : dE < 10 ? L('cukup, bisa tambah warna', 'fair, add a colour') : L('jauh, tambah warna', 'far, add colours')
   const sim = s.sepMethod === 'simulasi'
+  // ---------------------------------------------------------------- layers on / off
+  const eye = (film) => film == null || film < 0 ? <span className="eyeslot" /> : (
+    <button type="button" className={'eyebtn' + (hiddenFilms.includes(film) ? ' off' : '')} title={hiddenFilms.includes(film) ? L('Tampilkan film ini di pratinjau', 'Show this film in the preview') : L('Sembunyikan film ini di pratinjau (hanya tampilan, tidak mengubah film)', 'Hide this film in the preview (view only, the film is not changed)')}
+      onClick={() => { setFilmView(null); setHiddenFilms((h) => (h.includes(film) ? h.filter((x) => x !== film) : [...h, film])) }}><Icon name="eye" size={14} /></button>
+  )
   // ---------------------------------------------------------------- spot layers
   const spotFilms = sepFilms ? sepFilms.filter((f) => f.role === 'spot') : []
   const hasSpot = (c) => s.sepSpots.some((p) => p.rgb.every((v, k) => Math.abs(v - c[k]) <= 6))
@@ -1633,17 +1668,19 @@ export default function App() {
     <div className="spots">
       <div className="spots-head">
         <span>{L('Lapisan spot', 'Spot layers')}</span>
-        <Help text={L('Bagian desain yang tidak boleh jadi titik halftone (logo, tulisan, blok warna) dicetak PADAT dengan tintanya sendiri: film sendiri tanpa titik, di atas underbase padat, film warna lain dikosongkan di situ (knockout) dan spot dilebarkan sedikit (Expand warna) supaya rapat. Dicetak setelah warna simulasi, sebelum highlight putih. Pilih warnanya dari saran (warna rata di desain) atau pipet. Yang jadi spot hanya bidang warna itu yang bertepi tegas (logo, tulisan, blok warna), sampai garis 1 px; foto / gradasi yang kebetulan melewati warna yang sama tetap halftone. Spot otomatis dilebarkan 1 px ke warna di sekitarnya (trap), tidak ke kaos kosong. Toleransi = seberapa mirip warna desain supaya ikut spot. "Hanya area kuas": spot hanya di bagian yang ditandai Kuas teks (tab Halftone → Lindungi teks), mis. warna logo yang juga ada di gambar.', 'Parts of the design that must not be screened (logos, lettering, colour blocks) print SOLID in their own ink: a film without dots, on a solid underbase, the other films left empty there (knockout) and the spot spread a little (Colour expand) so it closes up. Printed after the simulated colours, before the highlight white. Pick the colour from the suggestions (flat colours of the design) or the pipette. Only areas of that colour with a sharp edge become spot (logos, lettering, colour blocks), down to 1 px lines; a photo / gradient that happens to pass through the same colour stays screened. A spot is spread 1 px over the colours around it (trap), never onto bare shirt. Tolerance = how close a design colour must be to print in the spot. "Brush area only": the spot only where marked with the text brush (Halftone tab → Protect text), e.g. a logo colour that also occurs in the artwork.')} />
+        <Help text={L('Bagian desain yang tidak boleh jadi titik halftone (logo, tulisan, blok warna) dicetak PADAT dengan tintanya sendiri: film sendiri tanpa titik, di atas underbase padat, film warna lain dikosongkan di situ (knockout) dan spot dilebarkan sedikit (Expand warna) supaya rapat. Dicetak setelah warna simulasi, sebelum highlight putih. Pilih warnanya dari saran (warna rata di desain) atau pipet. Yang jadi spot hanya bidang warna itu yang bertepi tegas (logo, tulisan, blok warna), sampai garis 1 px; foto / gradasi yang kebetulan melewati warna yang sama tetap halftone. Spot otomatis dilebarkan 1 px ke warna di sekitarnya (trap), tidak ke kaos kosong. Toleransi = seberapa mirip warna desain supaya ikut spot. "Rentang warna" = seperti Select > Color Range: SEMUA piksel dengan warna itu (dan warna sampel tambahan +) ikut, tanpa aturan tepi; bagian yang ikut terpilih padahal bukan logo dibersihkan dengan kuas − (hapus dari spot), yang terlewat ditambah dengan kuas +. Ikon mata = sembunyikan / tampilkan film di pratinjau (seperti channel). "Hanya area kuas": spot hanya di bagian yang ditandai Kuas teks (tab Halftone → Lindungi teks), mis. warna logo yang juga ada di gambar.', 'Parts of the design that must not be screened (logos, lettering, colour blocks) print SOLID in their own ink: a film without dots, on a solid underbase, the other films left empty there (knockout) and the spot spread a little (Colour expand) so it closes up. Printed after the simulated colours, before the highlight white. Pick the colour from the suggestions (flat colours of the design) or the pipette. Only areas of that colour with a sharp edge become spot (logos, lettering, colour blocks), down to 1 px lines; a photo / gradient that happens to pass through the same colour stays screened. A spot is spread 1 px over the colours around it (trap), never onto bare shirt. Tolerance = how close a design colour must be to print in the spot. "Colour range" = like Select > Color Range: EVERY pixel of that colour (and the extra + samples) is taken, no edge rule; parts picked that are not the logo are cleaned with the − brush (remove from spot), missed parts added with the + brush. Eye icon = hide / show a film in the preview (like channels). "Brush area only": the spot only where marked with the text brush (Halftone tab → Protect text), e.g. a logo colour that also occurs in the artwork.')} />
       </div>
       {s.sepSpots.map((p, j) => {
         const inkRgb = p.ink || p.rgb
         const f = spotFilms.find((x) => x.rgb.every((v, k) => v === inkRgb[k]))
+        const fi = f && sepFilms ? sepFilms.indexOf(f) : -1
         const c = p.name ? null : catInk(inkRgb)
         const { title, ref } = splitLine(p.name || (c ? inkLine(c.ink, c.cat) : ''))
         const open = inkPick === `spot:${j}`
         return (
           <React.Fragment key={j}>
-            <div className={'spotcard' + (open ? ' open' : '')}>
+            <div className={'spotcard' + (open ? ' open' : '') + (hiddenFilms.includes(fi) ? ' hid' : '')}>
+              {eye(fi)}
               <span className="spotpair" title={L('Warna di desain → tinta spot', 'Design colour → spot ink')}>
                 <span className="dot" style={{ background: rgbHex(p.rgb) }} />
                 <span className="arrow">→</span>
@@ -1659,8 +1696,21 @@ export default function App() {
                   <span className="mono">{rgbHex(inkRgb).toUpperCase()}</span>
                   {f ? <span>{Math.round(f.coverage * 100)} %</span> : sepFilms ? <span>{L('tidak ada yang cocok', 'nothing matches')}</span> : null}
                 </div>
+                <Seg value={p.range ? 'rentang' : 'tepi'} onChange={(v) => editSpot(j, { range: v === 'rentang' })}
+                  options={[['tepi', L('Otomatis', 'Auto')], ['rentang', L('Rentang warna', 'Colour range')]]} />
+                <div className="spotsamples">
+                  {(p.samples || []).map((c, k) => (
+                    <button key={k} type="button" className="sample" style={{ '--c': rgbHex(c) }} title={L('Sampel warna tambahan (klik untuk buang)', 'Extra sample colour (click to remove)')}
+                      onClick={() => editSpot(j, { samples: p.samples.filter((_, x) => x !== k) })}>×</button>
+                  ))}
+                  {pipette && (p.samples || []).length < 16 && <button type="button" className="ibtn small" title={L('+ sampel warna (pipet): warna lain yang ikut spot ini, seperti Shift-klik di Color Range', '+ sample colour (pipette): another colour of this spot, like Shift-click in Color Range')}
+                    onClick={async () => { try { const r = await new window.EyeDropper().open(); editSpot(j, { samples: [...(p.samples || []), hexRgb(r.sRGBHex)] }) } catch { /* cancelled */ } }}>+</button>}
+                  <span className="grow" />
+                  <button type="button" className={'ibtn small' + (brushOn && brush.mode === 'spot-tambah' && (brush.layer || 0) === j ? ' on' : '')} title={L('Kuas: tambah ke spot ini (bagian yang terlewat)', 'Brush: add to this spot (missed parts)')} onClick={() => spotBrush(j, 'spot-tambah')}>+<Icon name="brush" size={12} /></button>
+                  <button type="button" className={'ibtn small' + (brushOn && brush.mode === 'spot-hapus' ? ' on' : '')} title={L('Kuas: hapus dari spot (bagian yang ikut terpilih padahal bukan logo)', 'Brush: remove from spot (parts picked that are not the logo)')} onClick={() => spotBrush(j, 'spot-hapus')}>−<Icon name="brush" size={12} /></button>
+                </div>
                 <div className="spotctl">
-                  <span title={L('Toleransi: seberapa mirip warna desain (ΔE)', 'Tolerance: how close a design colour must be (ΔE)')}>±</span>
+                  <span title={p.range ? L('Fuzziness: seberapa jauh warna dari sampel masih ikut (ΔE)', 'Fuzziness: how far from the samples a colour may be (ΔE)') : L('Toleransi: seberapa mirip warna desain (ΔE)', 'Tolerance: how close a design colour must be (ΔE)')}>±</span>
                   <Slider min={2} max={30} step={1} value={p.tol} onCommit={(v) => editSpot(j, { tol: v })} />
                   <span className="mono tol">{p.tol}</span>
                   <label className="spotarea" title={L('Hanya di area yang ditandai Kuas teks (Lindungi teks)', 'Only where marked with the text brush (Protect text)')}>
@@ -1764,7 +1814,8 @@ export default function App() {
         </Row>
       )}
       <div className="inklist">
-        {inkRows.length > 0 && <div className="inklist-head"><span>{L('Urutan cetak', 'Print order')}</span><span>{sepFilms ? L('luas · sudut', 'coverage · angle') : ''}</span></div>}
+        {inkRows.length > 0 && <div className="inklist-head"><span>{L('Urutan cetak', 'Print order')}</span>
+          {visHidden.length > 0 ? <button type="button" className="link" onClick={() => setHiddenFilms([])}>{L('tampilkan semua film', 'show all films')}</button> : <span>{sepFilms ? L('luas · sudut', 'coverage · angle') : ''}</span>}</div>}
         {inkRows.map((r, k) => {
           const up = k > 0 && <button className="ibtn" type="button" title={L('Cetak lebih dulu', 'Print earlier')} onClick={() => moveRow(k, -1)}>↑</button>
           const down = k < inkRows.length - 1 && <button className="ibtn" type="button" title={L('Cetak lebih akhir', 'Print later')} onClick={() => moveRow(k, 1)}>↓</button>
@@ -1777,7 +1828,8 @@ export default function App() {
           const bar = cov != null && <span className="covbar" style={{ width: `${Math.max(2, cov)}%` }} />
           if (r.base) {
             return (
-              <div className="inkcard base" key="base">
+              <div className={'inkcard base' + (hiddenFilms.includes(film) ? ' hid' : '')} key="base">
+                {eye(film)}
                 <span className="inksw"><span className="inkno">{no}</span></span>
                 <div className="inkmain">
                   <div className="inktitle">{L('Underbase putih', 'White underbase')}</div>
@@ -1801,7 +1853,8 @@ export default function App() {
           const open = inkPick === i
           return (
             <React.Fragment key={i}>
-            <div className={'inkcard' + (sepFilms && !f ? ' off' : '') + (open ? ' open' : '')}>
+            <div className={'inkcard' + (sepFilms && !f ? ' off' : '') + (open ? ' open' : '') + (hiddenFilms.includes(film) ? ' hid' : '')}>
+              {eye(film)}
               <label className={'inksw' + (kind ? ` ${kind}` : '')} style={{ '--c': hex }} title={L('Klik: warna bebas', 'Click: any colour')}>
                 <span className="inkno">{no}</span>
                 <input type="color" value={hex}

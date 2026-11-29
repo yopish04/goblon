@@ -115,7 +115,7 @@ fn bands_and_windows_match_full_render() {
             (rgb.clone(), alpha.clone())
         };
         if (ow, oh) != (w0, h0) {
-            let src = Prepared { w: w0, h: h0, pre_w: w0, src_box: [0, 0, w0, h0], rgb: rgb.clone(), alpha: alpha.clone(), bg: None, bg_used: None, solid: None };
+            let src = Prepared { w: w0, h: h0, pre_w: w0, src_box: [0, 0, w0, h0], rgb: rgb.clone(), alpha: alpha.clone(), bg: None, bg_used: None, solid: None, spot_edit: None };
             let rz = Resizer::from_prepared(std::sync::Arc::new(src), ow, oh, settings(p).resample);
             for _ in 0..4 {
                 let x0 = rng.next(ow - 1);
@@ -148,7 +148,7 @@ fn bands_and_windows_match_full_render() {
             let name = format!("{name}{tag}");
             let full = render(&fc, &fa, ow, oh, &s);
             let plan = Plan::new(
-                Prepared { w: w0, h: h0, pre_w: w0, src_box: [0, 0, w0, h0], rgb: rgb.clone(), alpha: alpha.clone(), bg: None, bg_used: None, solid: None },
+                Prepared { w: w0, h: h0, pre_w: w0, src_box: [0, 0, w0, h0], rgb: rgb.clone(), alpha: alpha.clone(), bg: None, bg_used: None, solid: None, spot_edit: None },
                 ow,
                 oh,
                 s.clone(),

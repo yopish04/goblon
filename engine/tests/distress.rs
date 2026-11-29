@@ -313,6 +313,7 @@ fn band_identity(
             bg: None,
             bg_used: None,
             solid: None,
+            spot_edit: None,
         },
         ow,
         oh,

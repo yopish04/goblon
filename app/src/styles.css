@@ -388,3 +388,18 @@ input.tiny { width: 54px; flex: none; }
 .sugg { width: 26px; height: 26px; border-radius: 7px; border: 1px solid rgba(127,127,127,.4); background: var(--c); color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; filter: drop-shadow(0 0 1px rgba(0,0,0,.5)); }
 .sugg:hover { outline: 2px solid var(--accent); }
 .sugg:disabled { opacity: .4; cursor: default; }
+
+/* layers on / off, spot range */
+.eyebtn { flex: none; width: 20px; height: 22px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; position: relative; }
+.eyebtn:hover { color: var(--text); }
+.eyebtn.off { color: var(--muted); opacity: .55; }
+.eyebtn.off::after { content: ''; position: absolute; left: 3px; right: 3px; top: 50%; height: 1.5px; background: currentColor; transform: rotate(-35deg); }
+.eyeslot { flex: none; width: 20px; }
+.inkcard.hid .inksw, .inkcard.hid .inkmain, .spotcard.hid .spotpair, .spotcard.hid .inkmain { opacity: .4; }
+.spotsamples { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
+.spotsamples .grow { flex: 1; }
+.sample { width: 18px; height: 18px; border-radius: 5px; border: 1px solid rgba(127,127,127,.4); background: var(--c); color: transparent; font-size: 11px; line-height: 1; padding: 0; cursor: pointer; }
+.sample:hover { color: #fff; text-shadow: 0 0 2px #000; }
+.ibtn.small { width: auto; min-width: 22px; height: 22px; padding: 0 4px; gap: 1px; font-size: 12px; }
+.spotcard .seg { margin-top: 4px; }
+.spotpick { width: auto; }

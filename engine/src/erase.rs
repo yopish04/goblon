@@ -19,6 +19,15 @@ pub enum BrushMode {
     Teks,
     /// "Lindungi teks": not lettering (screened as usual)
     BukanTeks,
+    /// sablon: into spot layer `Stroke::layer` (printed solid in that spot ink)
+    SpotTambah,
+    /// sablon: out of every spot layer (screened as usual)
+    SpotHapus,
+}
+
+/// a spot brush mode (the image is not changed)
+pub fn is_spot(m: BrushMode) -> bool {
+    matches!(m, BrushMode::SpotTambah | BrushMode::SpotHapus)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -28,6 +37,9 @@ pub struct Stroke {
     pub r: f64,
     /// polyline in source pixels (x, y); one point = a dot
     pub pts: Vec<[f64; 2]>,
+    /// spot brush: which spot layer (0..)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u8>,
 }
 
 /// largest brush radius (source pixels) and total number of points accepted
@@ -107,7 +119,7 @@ pub fn apply(
                 alpha[q] = orig_alpha[q];
                 rgb[q * 3..q * 3 + 3].copy_from_slice(&orig_rgb[q * 3..q * 3 + 3]);
             }),
-            BrushMode::Teks | BrushMode::BukanTeks => {}
+            BrushMode::Teks | BrushMode::BukanTeks | BrushMode::SpotTambah | BrushMode::SpotHapus => {}
         }
     }
 }
@@ -118,7 +130,21 @@ pub fn apply_text(mask: &mut [f32], w: usize, h: usize, strokes: &[Stroke]) {
         match s.mode {
             BrushMode::Teks => cover(s, w, h, |q| mask[q] = 1.0),
             BrushMode::BukanTeks => cover(s, w, h, |q| mask[q] = 0.0),
-            BrushMode::Hapus | BrushMode::Kembalikan => {}
+            _ => {}
+        }
+    }
+}
+
+/// apply the spot strokes to the spot mask (SpotTambah = layer + 1, SpotHapus = 255)
+pub fn apply_spot(mask: &mut [u8], w: usize, h: usize, strokes: &[Stroke]) {
+    for s in strokes {
+        match s.mode {
+            BrushMode::SpotTambah => {
+                let v = s.layer.unwrap_or(0).min(249) + 1;
+                cover(s, w, h, |q| mask[q] = v)
+            }
+            BrushMode::SpotHapus => cover(s, w, h, |q| mask[q] = 255),
+            _ => {}
         }
     }
 }

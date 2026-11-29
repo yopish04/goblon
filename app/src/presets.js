@@ -291,17 +291,21 @@ const ENUMS = {
   sepShape: SHAPES.map(([v]) => v),
 }
 
-export const BRUSH_MODES = ['hapus', 'kembalikan', 'teks', 'bukan-teks']
+export const BRUSH_MODES = ['hapus', 'kembalikan', 'teks', 'bukan-teks', 'spot-tambah', 'spot-hapus']
 /** the "Lindungi teks" brush modes (the others belong to the eraser) */
 export const isTextMode = (m) => m === 'teks' || m === 'bukan-teks'
+/** the sablon spot brushes (add to a spot layer / take out of every spot layer) */
+export const isSpotMode = (m) => m === 'spot-tambah' || m === 'spot-hapus'
 /** LPI of the lettering with "Titik halus" (as Settings::text_fine_lpi in the engine) */
 export const textFineLpi = (lpi, dpi) => Math.max(lpi, Math.min(Math.max(lpi * 2, 45), Math.min(75, dpi / 4)))
 const okStroke = (s) => s && BRUSH_MODES.includes(s.mode) && Number.isFinite(s.r) && s.r >= 0.5 && s.r <= 5000 &&
+  (s.layer === undefined || (Number.isInteger(s.layer) && s.layer >= 0 && s.layer < 8)) &&
   Array.isArray(s.pts) && s.pts.length > 0 && s.pts.every((p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
 
 /** valid spot layers ([{rgb, ink?, tol, area, name?, catId?}], at most 8) */
 const okRgb = (c) => Array.isArray(c) && c.length === 3 && c.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)
 export const okSpots = (v) => Array.isArray(v) && v.length <= 8 && v.every((p) => p && okRgb(p.rgb) && (p.ink === undefined || okRgb(p.ink)) &&
+  (p.samples === undefined || (Array.isArray(p.samples) && p.samples.length <= 16 && p.samples.every(okRgb))) && (p.range === undefined || typeof p.range === 'boolean') &&
   Number.isFinite(p.tol) && p.tol >= 1 && p.tol <= 40 && typeof p.area === 'boolean' && (p.name === undefined || (typeof p.name === 'string' && p.name.length <= 200)) &&
   (p.catId === undefined || (typeof p.catId === 'string' && p.catId.length <= 80)))
 
@@ -351,7 +355,7 @@ export function toSep(s, palette = [], extra = []) {
     // inks given one by one: the set is not used (the same inks keep the same result)
     // CMYK / grayscale stay so with inks set by hand (angles, lightness-only matching)
     ink_set: s.sepSet === 'cmyk' || s.sepSet === 'grayscale' ? s.sepSet : s.sepSet === 'saya' || (s.sepInks || []).length ? 'auto' : s.sepSet,
-    spots: s.sepMethod === 'spot' ? [] : (s.sepSpots || []).map((p) => ({ rgb: p.rgb, ink: p.ink || null, tol: num(p.tol, 10, 1, 40), area: !!p.area })),
+    spots: s.sepMethod === 'spot' ? [] : (s.sepSpots || []).map((p) => ({ rgb: p.rgb, samples: p.samples || [], range: !!p.range, ink: p.ink || null, tol: num(p.tol, 10, 1, 40), area: !!p.area })),
     palette: s.sepSet === 'katalog' && !(s.sepInks || []).length ? palette : [],
     palette_extra: s.sepSet === 'katalog' && !(s.sepInks || []).length && s.sepExtra ? extra : [],
     base_after: Math.round(num(s.sepBaseAfter, 0, 0, (s.sepInks || []).length)),

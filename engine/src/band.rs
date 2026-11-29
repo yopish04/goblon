@@ -46,6 +46,7 @@ impl Resizer {
             bg: None,
             bg_used: None,
             solid: None,
+            spot_edit: None,
         };
         Resizer::from_prepared(Arc::new(src), ow, oh, crate::resize::Resample::Lanczos)
     }
@@ -245,6 +246,22 @@ impl Plan {
             Some(r) => r.solid(x0, y0, x1, y1)?,
             None => (y0..y1).flat_map(|y| s[y * self.src.w + x0..y * self.src.w + x1].iter().copied()).collect(),
         })
+    }
+
+    /// the sablon spot brush mask of a window at print resolution (nearest source
+    /// pixel; None = no spot strokes)
+    pub fn spot_edit(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<Vec<u8>> {
+        let s = self.src.spot_edit.as_ref()?;
+        let (sw, sh) = (self.src.w, self.src.h);
+        let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0));
+        for y in y0..y1 {
+            let sy = (((y as f64 + 0.5) * sh as f64 / self.h as f64) as usize).min(sh - 1);
+            for x in x0..x1 {
+                let sx = (((x as f64 + 0.5) * sw as f64 / self.w as f64) as usize).min(sw - 1);
+                out.push(s[sy * sw + sx]);
+            }
+        }
+        Some(out)
     }
 
     /// exact RGBA8 pixels of the print window [x0, x1) x [y0, y1)
