@@ -586,3 +586,23 @@ fn catalogue_spot_black_shirt_and_empty_catalogue() {
     let r = separate(&p, &settings(Shirt::Hitam), &empty);
     assert!(!r.inks.is_empty());
 }
+
+/// a brand without a blue: the standard Pantone blue is added (extra), but only where
+/// the brand has nothing close; a brand with every colour gets no extra ink
+#[test]
+fn brand_gets_extra_inks_only_where_it_lacks_a_colour() {
+    let p = design();
+    let brand_no_blue: Vec<[u8; 3]> = vec![[255, 255, 255], [0xff, 0xcd, 0x00], [0xda, 0x29, 0x1c], [0x97, 0x99, 0x9b]];
+    let sep = |palette: Vec<[u8; 3]>| SepSettings { palette, palette_extra: KATALOG.to_vec(), ..katalog_sep(Method::Simulasi) };
+    let r = separate(&p, &settings(Shirt::Hitam), &sep(brand_no_blue.clone()));
+    let rgb: Vec<[u8; 3]> = r.inks.iter().map(|i| i.rgb).collect();
+    println!("no blue: {rgb:?} dE {:.2}", r.delta_e);
+    assert!(rgb.contains(&[0x00, 0x33, 0xa0]), "the Pantone blue added: {rgb:?}");
+    let extra = rgb.iter().filter(|c| !brand_no_blue.contains(c)).count();
+    assert!(extra <= 2, "only what the brand lacks: {rgb:?}");
+    let only = separate(&p, &settings(Shirt::Hitam), &SepSettings { palette_extra: Vec::new(), ..sep(brand_no_blue) });
+    assert!(r.delta_e < only.delta_e - 1.0, "with {} without {}", r.delta_e, only.delta_e);
+    // the full catalogue as the brand: nothing to add
+    let full = separate(&p, &settings(Shirt::Hitam), &sep(KATALOG.to_vec()));
+    assert!(full.inks.iter().all(|i| KATALOG.contains(&i.rgb)));
+}

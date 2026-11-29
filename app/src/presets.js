@@ -135,6 +135,7 @@ export const DEFAULTS = {
   // the film border with registration marks
   sepMethod: 'simulasi',
   sepSet: 'auto',
+  sepExtra: true, // with a brand: standard Pantone colours added where the brand has nothing close
   sepKatalog: 'std', // with sepSet 'katalog': which ink catalogue ('std' = standard Pantone, 'x:<brand>' = imported)
   sepColors: 6,
   sepInks: [],
@@ -331,7 +332,7 @@ export function pickSettings(s, keys) {
 // ------------------------------------------------------------------ sablon (screen printing)
 /** the separation settings for the engine (sablon::SepSettings); `palette` = the colours
  * of the chosen ink catalogue ([[r, g, b]], for the ink set 'katalog') */
-export function toSep(s, palette = []) {
+export function toSep(s, palette = [], extra = []) {
   const num = (v, d, lo, hi) => (Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : d)
   return {
     method: s.sepMethod,
@@ -340,6 +341,7 @@ export function toSep(s, palette = []) {
     // inks given one by one: the set is not used (the same inks keep the same result)
     ink_set: s.sepSet === 'saya' || (s.sepInks || []).length ? 'auto' : s.sepSet,
     palette: s.sepSet === 'katalog' && !(s.sepInks || []).length ? palette : [],
+    palette_extra: s.sepSet === 'katalog' && !(s.sepInks || []).length && s.sepExtra ? extra : [],
     base_after: Math.round(num(s.sepBaseAfter, 0, 0, (s.sepInks || []).length)),
     underbase: s.sepBase === 'auto' ? null : s.sepBase === 'ya',
     choke_mm: num(s.sepChoke, 0.1, 0, 2),

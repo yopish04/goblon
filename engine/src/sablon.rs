@@ -166,6 +166,11 @@ pub struct SepSettings {
     /// fluorescent inks are left out by the caller (their screen colour is only a hint)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub palette: Vec<[u8; 3]>,
+    /// with `InkSet::Katalog`: colours used only where `palette` (a brand) has nothing
+    /// close enough (the standard Pantone screen-print colours, bought or mixed). Each
+    /// one must make the match clearly better (`EXTRA_COST`) than a brand ink
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub palette_extra: Vec<[u8; 3]>,
     /// angle of the white films (underbase and highlight white) when they should not
     /// share the colours' screen (e.g. 15 deg away, as in hand-made film separations:
     /// a shifted white screen gives no moire with the colours). None = the colour angle
@@ -195,6 +200,7 @@ impl Default for SepSettings {
             max_dot: 1.0,
             strong_inks: false,
             palette: Vec::new(),
+            palette_extra: Vec::new(),
             white_angle: None,
         }
     }
@@ -744,7 +750,14 @@ pub fn auto_inks_with(p: &Prepared, shirt: [f32; 3], n: usize, highlight: bool, 
 /// spot on a black shirt: muted inks darker than this (OKLab L) are not offered
 const SPOT_DARK_L: f32 = 0.4;
 
-pub fn catalog_inks(p: &Prepared, shirt: [f32; 3], n: usize, highlight: bool, palette: &[[u8; 3]], spot: bool) -> Vec<Ink> {
+/// an extra (non-brand) ink is chosen only when it makes the match this much better
+/// (relative) than the best brand ink in its place, or than leaving the place as is
+const EXTRA_MARGIN: f32 = 0.1;
+/// an extra ink is offered only for a colour the brand does not have: no brand ink
+/// closer than this (OKLab, about ΔE 8)
+const EXTRA_GAP: f32 = 0.08;
+
+pub fn catalog_inks(p: &Prepared, shirt: [f32; 3], n: usize, highlight: bool, palette: &[[u8; 3]], extra: &[[u8; 3]], spot: bool) -> Vec<Ink> {
     let n = n.clamp(1, MAX_INKS);
     let sh = oklab(shirt.map(lin));
     let dark = needs_underbase(shirt);
@@ -774,17 +787,20 @@ pub fn catalog_inks(p: &Prepared, shirt: [f32; 3], n: usize, highlight: bool, pa
     let targets = design_clusters(&s, k);
     // candidates: the catalogue without whites (the base / highlight make white),
     // without colours of (about) the shirt, and on a black shirt without near-blacks
-    let mut cand: Vec<([u8; 3], [f32; 3])> = palette
+    // (rgb, OKLab, extra): the brand first, so a colour in both stays a brand ink
+    let mut cand: Vec<([u8; 3], [f32; 3], bool)> = palette
         .iter()
-        .map(|&c| (c, lab_of(c)))
-        .filter(|(_, l)| !whiteish(l) && dist2(*l, sh) > NEAR_SHIRT * NEAR_SHIRT)
-        .filter(|(_, l)| !(sh[0] < BLACK_SHIRT_L && blackish(*l)))
+        .map(|&c| (c, lab_of(c), false))
+        .chain(extra.iter().map(|&c| (c, lab_of(c), true)).filter(|(_, l, _)| palette.iter().all(|&b| dist2(lab_of(b), *l) > EXTRA_GAP * EXTRA_GAP)))
+        .filter(|(_, l, _)| !whiteish(l) && dist2(*l, sh) > NEAR_SHIRT * NEAR_SHIRT)
+        .filter(|(_, l, _)| !(sh[0] < BLACK_SHIRT_L && blackish(*l)))
         // spot on a black shirt: a solid dark, muted ink (navy, dark brown) only looks
         // like a stain next to the shirt; those design areas are left to the shirt.
         // Dark but strong inks (286 C blue, Reflex Blue) stay
-        .filter(|(_, l)| !(spot && sh[0] < BLACK_SHIRT_L && l[0] < SPOT_DARK_L && chroma(*l) < 0.1))
+        .filter(|(_, l, _)| !(spot && sh[0] < BLACK_SHIRT_L && l[0] < SPOT_DARK_L && chroma(*l) < 0.1))
         .collect();
-    cand.sort_by(|a, b| a.0.cmp(&b.0));
+    // one entry per colour, the brand one kept (stable sort: brand before extra)
+    cand.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
     cand.dedup_by(|a, b| a.0 == b.0);
     let base_white = dark || sh[0] > 0.9;
     let err = |t: [f32; 3], set: &[[f32; 3]]| -> f32 {
@@ -796,19 +812,28 @@ pub fn catalog_inks(p: &Prepared, shirt: [f32; 3], n: usize, highlight: bool, pa
         }
     };
     let total = |set: &[[f32; 3]]| -> f32 { targets.iter().map(|(t, w)| w.powf(0.6) * err(*t, set)).sum() };
+    let score = |pick: &[usize]| -> f32 { total(&pick.iter().map(|&i| cand[i].1).collect::<Vec<_>>()) };
+    // the best candidate for a place (`with(i)` = the pick with candidate i there): the
+    // best brand ink, unless an extra ink is clearly better than it and than `now`
+    let choose = |with: &dyn Fn(usize) -> Vec<usize>, pick: &[usize], now: f32| -> Option<(f32, usize)> {
+        let best = |extra: bool| {
+            (0..cand.len())
+                .filter(|&i| cand[i].2 == extra && !pick.contains(&i))
+                .map(|i| (score(&with(i)), i))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        let b = best(false);
+        match (b, best(true)) {
+            (b, Some(e)) if e.0 < b.map_or(now, |b| b.0.min(now)) * (1.0 - EXTRA_MARGIN) => Some(e),
+            (Some(b), _) => Some(b),
+            (None, e) => e.filter(|e| e.0 < now * (1.0 - EXTRA_MARGIN)),
+        }
+    };
     let k = k.min(cand.len());
     let mut pick: Vec<usize> = Vec::new();
     while pick.len() < k {
-        let labs: Vec<[f32; 3]> = pick.iter().map(|&i| cand[i].1).collect();
-        let now = total(&labs);
-        let best = (0..cand.len())
-            .filter(|i| !pick.contains(i))
-            .map(|i| {
-                let mut s2 = labs.clone();
-                s2.push(cand[i].1);
-                (total(&s2), i)
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let now = score(&pick);
+        let best = choose(&|i| [pick.as_slice(), &[i]].concat(), &pick, if pick.is_empty() { f32::INFINITY } else { now });
         match best {
             // an ink that changes (almost) nothing (under 1 % better) is not worth a screen
             Some((v, i)) if pick.is_empty() || v < now * 0.99 - 1e-4 => pick.push(i),
@@ -818,16 +843,16 @@ pub fn catalog_inks(p: &Prepared, shirt: [f32; 3], n: usize, highlight: bool, pa
     for _ in 0..3 {
         let mut better = false;
         for j in 0..pick.len() {
-            let labs: Vec<[f32; 3]> = pick.iter().map(|&i| cand[i].1).collect();
-            let now = total(&labs);
-            let alt = (0..cand.len())
-                .filter(|i| !pick.contains(i))
-                .map(|i| {
-                    let mut s2 = labs.clone();
-                    s2[j] = cand[i].1;
-                    (total(&s2), i)
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
+            let now = score(&pick);
+            let alt = choose(
+                &|i| {
+                    let mut p2 = pick.clone();
+                    p2[j] = i;
+                    p2
+                },
+                &pick,
+                now,
+            );
             if let Some((v, i)) = alt {
                 if v < now - 1e-6 {
                     pick[j] = i;
@@ -1347,7 +1372,25 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
     let (inks, base_after) = if !sep.inks.is_empty() {
         (sep.inks.clone(), sep.base_after.min(sep.inks.len()))
     } else if sep.ink_set == InkSet::Katalog && !sep.palette.is_empty() {
-        (catalog_inks(p, shirt, sep.colors, sep.highlight, &sep.palette, sep.method == Method::Spot), 0)
+        let spot = sep.method == Method::Spot;
+        let brand = catalog_inks(p, shirt, sep.colors, sep.highlight, &sep.palette, &[], spot);
+        let mixed = if sep.palette_extra.is_empty() { Vec::new() } else { catalog_inks(p, shirt, sep.colors, sep.highlight, &sep.palette, &sep.palette_extra, spot) };
+        // extra (non-brand) inks only when the print model says they really help: the
+        // quick choice above can trade a brand ink for a helper colour (cream, light
+        // grey) that prints no better
+        let same = mixed.is_empty() || mixed.iter().map(|i| i.rgb).eq(brand.iter().map(|i| i.rgb));
+        let inks = if same {
+            brand
+        } else {
+            let base = sep.underbase.unwrap_or_else(|| needs_underbase(shirt)).then_some(sep.base_opacity);
+            let (eb, em) = (ink_set_error(p, shirt, base, &brand, sep, s.dpi), ink_set_error(p, shirt, base, &mixed, sep, s.dpi));
+            if em < eb * (1.0 - EXTRA_GAIN) {
+                mixed
+            } else {
+                brand
+            }
+        };
+        (inks, 0)
     } else if sep.ink_set == InkSet::Auto || sep.ink_set == InkSet::Katalog {
         (auto_inks_with(p, shirt, sep.colors, sep.highlight, sep.strong_inks), 0)
     } else {
@@ -1470,6 +1513,36 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
 
 /// the print model for the inks `used` (print order, `base_after` of them before the
 /// base) and the separation's method and dot style
+/// extra inks are kept when the design prints at least this much closer with them
+const EXTRA_GAIN: f32 = 0.04;
+
+/// how close an ink set prints the design: mean colour difference (OKLab x 100) over a
+/// sample of the design's pixels, each solved as the separation does (spot: the
+/// nearest single ink or the shirt)
+fn ink_set_error(p: &Prepared, shirt: [f32; 3], base: Option<f32>, inks: &[Ink], sep: &SepSettings, dpi: f64) -> f32 {
+    let m = model_of(shirt, base, inks, 0, sep, dpi);
+    let px = p.w * p.h;
+    let qs: Vec<usize> = (0..px).step_by((px / 4000).max(1)).filter(|&q| p.alpha[q] >= 0.5).collect();
+    if qs.is_empty() {
+        return 0.0;
+    }
+    let warm = vec![0f32; 1 + inks.len()];
+    let sum: f32 = qs
+        .par_iter()
+        .map(|&q| {
+            let c = [p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]];
+            if sep.method == Method::Simulasi {
+                let t = m.target(c);
+                let x = solve(&m, t, &warm);
+                dist2(oklab(m.avg(x[0], &x[1..])), t).sqrt()
+            } else {
+                nearest(&m, c, &mut vec![0f32; 1 + inks.len()])
+            }
+        })
+        .sum();
+    sum / qs.len() as f32 * 100.0
+}
+
 fn model_of(shirt: [f32; 3], base: Option<f32>, used: &[Ink], base_after: usize, sep: &SepSettings, dpi: f64) -> Model {
     let mut m = Model::new(shirt, base, used, base_after);
     if sep.method == Method::Simulasi {

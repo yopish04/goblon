@@ -5,6 +5,7 @@ import { open, save } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import logoMark from './logo-mark.svg'
 import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, rgbHex, hexRgb, okInks, shirtTone, inkSets } from './presets.js'
+import { BRANDS } from './merek.js'
 import { STD, STD_ID, ALL_ID, allCatalog, inkKind, catalogPalette, inkTitle, inkRef, inkLine, splitLine, findInk, okCatalogs, readXlsx, catalogsFromSheets, hexToRgb8, lab8, nearestIn, brandName, inkShort } from './katalog.js'
 import CanvasViewer from './CanvasViewer.jsx'
 import { Help, Menu, NumField, Row, Seg, Slider, fmt, unpack } from './ui.jsx'
@@ -205,10 +206,15 @@ export default function App() {
   // sablon ink catalogues imported from .xlsx (brand colour charts; the standard Pantone
   // one is built in), kept in the local settings file only
   const [catalogs, setCatalogs] = useState([])
-  const allCats = useMemo(() => [STD, ...catalogs], [catalogs])
+  // standard Pantone, the built-in brands (an imported one with the same name replaces
+  // its built-in chart), then the other imported ones
+  const allCats = useMemo(() => [STD, ...BRANDS.map((b) => catalogs.find((c) => c.id === b.id) || b), ...catalogs.filter((c) => !BRANDS.some((b) => b.id === c.id))], [catalogs])
   const everyCat = useMemo(() => allCatalog(allCats), [allCats])
-  const activeCat = s.sepKatalog === ALL_ID && catalogs.length ? everyCat : allCats.find((c) => c.id === s.sepKatalog) || STD
+  const activeCat = s.sepKatalog === ALL_ID ? everyCat : allCats.find((c) => c.id === s.sepKatalog) || STD
   const catPalette = useMemo(() => catalogPalette(activeCat), [activeCat])
+  // a brand: the standard Pantone colours it lacks may be added (sepExtra)
+  const isBrand = activeCat.id !== STD_ID && activeCat.id !== ALL_ID
+  const extraPalette = useMemo(() => (isBrand ? catalogPalette(STD) : []), [isBrand])
   const xlsxRef = useRef(null)
   const [inkPick, setInkPick] = useState(null) // ink row with the catalogue picker open
   const [pickCatId, setPickCatId] = useState(null) // the picker's catalogue ('*' = all)
@@ -563,7 +569,7 @@ export default function App() {
   const sablon = s.printMode === 'sablon'
   const sablonRef = useRef(sablon)
   sablonRef.current = sablon
-  const sepKey = useMemo(() => JSON.stringify(toSep(s, catPalette)), [s, catPalette])
+  const sepKey = useMemo(() => JSON.stringify(toSep(s, catPalette, extraPalette)), [s, catPalette, extraPalette])
   // ink names: the catalogue ink chosen by hand, else the catalogue ink with exactly this
   // colour (inks chosen from a catalogue), else the nearest common ink colour
   const catInk = (rgb) => findInk(rgb, allCats, activeCat.id)
@@ -1616,7 +1622,7 @@ export default function App() {
         <select value={s.sepSet === 'katalog' ? `katalog:${activeCat.id}` : s.sepSet} onChange={(e) => chooseSet(e.target.value)}>
           <optgroup label={L('Merek tinta (nama sesuai katalog merek)', 'Ink brand (names from the brand chart)')}>
             {allCats.map((c) => <option key={c.id} value={`katalog:${c.id}`}>{c.id === STD_ID ? L('Pantone sablon standar', 'Standard Pantone screen-print') : c.name} · {c.inks.length} {L('warna', 'colours')}</option>)}
-            {catalogs.length > 0 && <option value={`katalog:${ALL_ID}`}>{L('Semua merek', 'All brands')} · {everyCat.inks.length} {L('warna', 'colours')}</option>}
+            {<option value={`katalog:${ALL_ID}`}>{L('Semua merek', 'All brands')} · {everyCat.inks.length} {L('warna', 'colours')}</option>}
             <option value="impor">{L('+ Impor merek dari Excel (.xlsx)…', '+ Import brands from Excel (.xlsx)…')}</option>
           </optgroup>
           <optgroup label={L('Tanpa merek', 'No brand')}>
@@ -1637,7 +1643,7 @@ export default function App() {
           <div className="catcard-row">
             <div className="catname"><small>{L('Merek tinta', 'Ink brand')}</small><b>{activeCat.id === STD_ID ? L(STD.name, STD.en) : activeCat.id === ALL_ID ? L('Semua merek', 'All brands') : activeCat.name}</b></div>
             <button className="btn" type="button" title={L('Impor katalog warna merek dari file Excel (.xlsx)', 'Import brand colour charts from an Excel file (.xlsx)')} onClick={() => xlsxRef.current?.click()}><Icon name="plus" size={14} /><span>{L('Impor merek', 'Import brands')}</span></button>
-            {activeCat.id !== STD_ID && activeCat.id !== ALL_ID && <button className="btn icon" type="button" title={L('Hapus katalog ini dari komputer ini', 'Remove this catalogue from this computer')}
+            {catalogs.some((c) => c.id === activeCat.id) && <button className="btn icon" type="button" title={BRANDS.some((b) => b.id === activeCat.id) ? L('Hapus katalog impor ini (kembali ke katalog bawaan merek ini)', 'Remove this imported chart (back to the built-in one)') : L('Hapus katalog ini dari komputer ini', 'Remove this catalogue from this computer')}
               onClick={() => { setCatalogs((o) => o.filter((c) => c.id !== activeCat.id)); set({ sepKatalog: STD_ID, sepInks: [], sepBaseAfter: 0 }) }}><Icon name="x" size={14} /></button>}
           </div>
           <div className="catstrip">
@@ -1648,6 +1654,12 @@ export default function App() {
             <span><b>{catPalette.length}</b> {L('bisa dipilih otomatis', 'can be chosen automatically')}</span>
             {specialCount > 0 && <span><b>{specialCount}</b> {L('neon / metalik: manual', 'neon / metallic: by hand')}</span>}
           </div>
+          {isBrand && (
+            <label className="catextra" title={L('Kalau merek ini tidak punya warna yang mirip dengan warna desain, ditambahkan warna Pantone standar (beli atau campur). Hanya dipakai bila hasilnya jelas lebih mirip; tinta tambahan diberi tanda "Tambahan".', 'When this brand has nothing close to a design colour, a standard Pantone colour is added (buy or mix it). Used only when the match is clearly better; such inks are marked "Extra".')}>
+              <input type="checkbox" checked={!!s.sepExtra} onChange={(e) => set({ sepExtra: e.target.checked, sepInks: [], sepBaseAfter: 0 })} />
+              <span>{L('Tambah warna Pantone bila merek ini tidak punya yang mirip', 'Add a Pantone colour where this brand has nothing close')}</span>
+            </label>
+          )}
         </div>
       )}
       <input ref={xlsxRef} type="file" accept=".xlsx" hidden onChange={importXlsx} />
@@ -1691,6 +1703,8 @@ export default function App() {
           const title = role === 'ink' ? info?.title || L(...inkName(ink.rgb, role)) : L(...inkName(ink.rgb, role))
           const ref = role === 'ink' ? info?.ref || '' : info && info.cat?.id !== STD_ID ? info.title : ''
           const kind = role === 'ink' ? info?.kind || null : null
+          // an ink from outside the chosen brand (added because the brand lacks it)
+          const extraInk = role === 'ink' && s.sepSet === 'katalog' && isBrand && info?.cat && info.cat.id !== activeCat.id
           const hex = rgbHex(ink.rgb)
           const open = inkPick === i
           return (
@@ -1707,7 +1721,7 @@ export default function App() {
                   {!info?.cat && <option value="">{L('Warna bebas', 'Free colour')}</option>}
                   {allCats.map((c) => <option key={c.id} value={c.id}>{brandName(c)}</option>)}
                 </select>
-                <div className="inktitle" title={label}>{title}{kind && <span className={'kindpill ' + kind} title={kind === 'neon' ? L('Neon: di pratinjau lebih kusam dari aslinya; cetak di atas underbase penuh', 'Neon: duller in the preview than in print; print on a full underbase') : L('Metalik: kilaunya tidak tampak di pratinjau; biasanya dicetak terakhir, padat', 'Metallic: its shine does not show in the preview; usually printed last, solid')}>{kind === 'neon' ? 'Neon' : L('Metalik', 'Metallic')}</span>}</div>
+                <div className="inktitle" title={label}>{title}{extraInk && <span className="kindpill extra" title={L(`Tidak ada warna yang mirip di ${activeCat.name}: beli tinta ini atau campur sesuai Pantone-nya`, `${activeCat.name} has nothing close: buy this ink or mix it to its Pantone`)}>{L('Tambahan', 'Extra')}</span>}{kind && <span className={'kindpill ' + kind} title={kind === 'neon' ? L('Neon: di pratinjau lebih kusam dari aslinya; cetak di atas underbase penuh', 'Neon: duller in the preview than in print; print on a full underbase') : L('Metalik: kilaunya tidak tampak di pratinjau; biasanya dicetak terakhir, padat', 'Metallic: its shine does not show in the preview; usually printed last, solid')}>{kind === 'neon' ? 'Neon' : L('Metalik', 'Metallic')}</span>}</div>
                 <div className="inksub">
                   {ref && <span className="ref">{ref}</span>}
                   <span className="mono">{hex.toUpperCase()}</span>

@@ -153,6 +153,10 @@ struct Args {
     /// line: "#RRGGBB name ..."; implies --set-tinta katalog)
     #[arg(long)]
     palet: Option<PathBuf>,
+    /// with --palet: extra colours (same format) used only where the catalogue has
+    /// nothing close enough, e.g. the standard Pantone list next to a brand
+    #[arg(long)]
+    palet_tambahan: Option<PathBuf>,
     /// with --sablon: angle of the white films (underbase, highlight) on their own
     /// screen, e.g. 7.5 with colours at 22.5 (default: the colour angle)
     #[arg(long, allow_hyphen_values = true)]
@@ -478,17 +482,8 @@ fn main() -> Result<()> {
             boost: a.boost / 100.0,
             ink_saver: a.hemat_tinta / 100.0,
             max_dot: a.titik_maks / 100.0,
-            palette: match &a.palet {
-                Some(f) => std::fs::read_to_string(f)?
-                    .lines()
-                    .filter_map(|l| {
-                        let h = l.trim().strip_prefix('#')?.get(..6)?;
-                        let v = u32::from_str_radix(h, 16).ok()?;
-                        Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
-                    })
-                    .collect(),
-                None => Vec::new(),
-            },
+            palette: read_palette(&a.palet)?,
+            palette_extra: read_palette(&a.palet_tambahan)?,
             strong_inks: a.tinta_kuat,
             white_angle: a.sudut_putih,
             // --bentuk for the films too when given (default: the elliptical sim-process dot)
@@ -550,4 +545,17 @@ fn main() -> Result<()> {
         dt.as_secs_f64()
     );
     Ok(())
+}
+
+/// a catalogue text file: one ink per line, "#RRGGBB name ..."
+fn read_palette(f: &Option<PathBuf>) -> anyhow::Result<Vec<[u8; 3]>> {
+    let Some(f) = f else { return Ok(Vec::new()) };
+    Ok(std::fs::read_to_string(f)?
+        .lines()
+        .filter_map(|l| {
+            let h = l.trim().strip_prefix('#')?.get(..6)?;
+            let v = u32::from_str_radix(h, 16).ok()?;
+            Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+        })
+        .collect())
 }
