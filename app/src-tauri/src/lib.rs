@@ -1492,7 +1492,7 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
     };
     let t0 = Instant::now();
     let src2 = src.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || -> Result<Option<(SepJob, Vec<FilmInfo>, Vec<sablon::Ink>, usize, f32, Arc<Prepared>)>, String> {
+    let r = tauri::async_runtime::spawn_blocking(move || -> Result<Option<(SepJob, Vec<FilmInfo>, Vec<sablon::Ink>, usize, f32, Vec<[u8; 3]>, Arc<Prepared>)>, String> {
         let Some((prep, source_overview)) = prepared_for(&src2, &job, gen) else { return Ok(None) };
         let (w, h) = studiozea_engine::print_size(&prep, &job);
         let dpi = job.settings.dpi;
