@@ -140,6 +140,9 @@ export const DEFAULTS = {
   sepColors: 6,
   sepInks: [],
   sepBaseAfter: 0,
+  // spot layers (simulated / index): [{rgb, ink?, tol, area, name?, catId?}], the design
+  // colour printed solid in its own ink (logos, lettering); image-specific
+  sepSpots: [],
   sepBase: 'auto',
   sepChoke: 0.1,
   sepHighlight: true,
@@ -261,7 +264,7 @@ export function shirtCss(s) {
 // ------------------------------------------------------------------ saved settings
 // What is remembered between starts and kept in "Preset saya": the look, not the
 // image-specific crop / background tolerance. Projects keep everything.
-export const IMAGE_KEYS = ['crop', 'erase', 'rotate', 'mirror', 'bgTolerance', 'bgPockets', 'sepInks', 'sepBaseAfter']
+export const IMAGE_KEYS = ['crop', 'erase', 'rotate', 'mirror', 'bgTolerance', 'bgPockets', 'sepInks', 'sepBaseAfter', 'sepSpots']
 // the print type is not part of a look (a preset never switches DTF / sablon); projects keep it
 export const LOOK_KEYS = Object.keys(DEFAULTS).filter((k) => !IMAGE_KEYS.includes(k) && k !== 'printMode')
 export const PROJECT_KEYS = Object.keys(DEFAULTS)
@@ -282,7 +285,7 @@ const ENUMS = {
   textStyle: ['padat', 'halus'],
   printMode: ['dtf', 'sablon'],
   sepMethod: ['simulasi', 'index', 'spot'],
-  sepSet: ['auto', 'katalog', 'dasar', 'dasar-abu-dulu', 'hemat', 'gelap', 'saya'],
+  sepSet: ['auto', 'katalog', 'cmyk', 'grayscale', 'dasar', 'dasar-abu-dulu', 'hemat', 'gelap', 'saya'],
   sepDots: ['satu-sudut', 'roset', 'interlock'],
   sepBase: ['auto', 'ya', 'tidak'],
   sepShape: SHAPES.map(([v]) => v),
@@ -295,6 +298,12 @@ export const isTextMode = (m) => m === 'teks' || m === 'bukan-teks'
 export const textFineLpi = (lpi, dpi) => Math.max(lpi, Math.min(Math.max(lpi * 2, 45), Math.min(75, dpi / 4)))
 const okStroke = (s) => s && BRUSH_MODES.includes(s.mode) && Number.isFinite(s.r) && s.r >= 0.5 && s.r <= 5000 &&
   Array.isArray(s.pts) && s.pts.length > 0 && s.pts.every((p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+
+/** valid spot layers ([{rgb, ink?, tol, area, name?, catId?}], at most 8) */
+const okRgb = (c) => Array.isArray(c) && c.length === 3 && c.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)
+export const okSpots = (v) => Array.isArray(v) && v.length <= 8 && v.every((p) => p && okRgb(p.rgb) && (p.ink === undefined || okRgb(p.ink)) &&
+  Number.isFinite(p.tol) && p.tol >= 1 && p.tol <= 40 && typeof p.area === 'boolean' && (p.name === undefined || (typeof p.name === 'string' && p.name.length <= 200)) &&
+  (p.catId === undefined || (typeof p.catId === 'string' && p.catId.length <= 80)))
 
 /** a valid ink list ([{rgb, opacity, boost?, name?, catId?}], at most 12; name / catId = the catalogue ink and its catalogue) */
 export const okInks = (v) => Array.isArray(v) && v.length <= 12 && v.every((i) => i && Array.isArray(i.rgb) && i.rgb.length === 3 && i.rgb.every((c) => Number.isInteger(c) && c >= 0 && c <= 255) &&
@@ -310,6 +319,7 @@ function okValue(k, v) {
   if (k === 'crop') return v === null || (Array.isArray(v) && v.length === 4 && v.every((x) => Number.isFinite(x) && x >= 0))
   if (k === 'erase') return Array.isArray(v) && v.length <= 20000 && v.every(okStroke)
   if (k === 'sepInks') return okInks(v)
+  if (k === 'sepSpots') return okSpots(v)
   if (k === 'distress') return Array.isArray(v) && v.length <= 4 && v.every((l) => l && typeof l === 'object' && (l.path === null || typeof l.path === 'string'))
   if (k === 'angle' || k === 'bgTolerance' || k === 'sepWhiteAngle') return v === null || Number.isFinite(v)
   if (k === 'rosette' || k === 'bgPockets') return v === null || typeof v === 'boolean'
@@ -339,7 +349,9 @@ export function toSep(s, palette = [], extra = []) {
     colors: Math.round(num(s.sepColors, 6, 1, 12)),
     inks: (s.sepInks || []).map((i) => ({ rgb: i.rgb, opacity: i.opacity, boost: num(i.boost, 0, 0, 1) })),
     // inks given one by one: the set is not used (the same inks keep the same result)
-    ink_set: s.sepSet === 'saya' || (s.sepInks || []).length ? 'auto' : s.sepSet,
+    // CMYK / grayscale stay so with inks set by hand (angles, lightness-only matching)
+    ink_set: s.sepSet === 'cmyk' || s.sepSet === 'grayscale' ? s.sepSet : s.sepSet === 'saya' || (s.sepInks || []).length ? 'auto' : s.sepSet,
+    spots: s.sepMethod === 'spot' ? [] : (s.sepSpots || []).map((p) => ({ rgb: p.rgb, ink: p.ink || null, tol: num(p.tol, 10, 1, 40), area: !!p.area })),
     palette: s.sepSet === 'katalog' && !(s.sepInks || []).length ? palette : [],
     palette_extra: s.sepSet === 'katalog' && !(s.sepInks || []).length && s.sepExtra ? extra : [],
     base_after: Math.round(num(s.sepBaseAfter, 0, 0, (s.sepInks || []).length)),

@@ -580,6 +580,11 @@ export default function App() {
       const r = L(...inkName(rgb, role))
       return w && w.cat.id !== STD_ID ? `${r} · ${inkTitle(w.ink, w.cat)}` : r
     }
+    if (role === 'spot') {
+      const sp = s.sepSpots.find((p) => (p.ink || p.rgb).every((v, k) => v === rgb[k]))
+      const c = sp?.name ? null : catInk(rgb)
+      return `Spot · ${sp?.name || (c ? inkLine(c.ink, c.cat) : rgbHex(rgb).toUpperCase())}`
+    }
     if (name) return name
     const c = catInk(rgb)
     return c ? inkLine(c.ink, c.cat) : L(...inkName(rgb, role))
@@ -1497,7 +1502,10 @@ export default function App() {
     const rgb = hexToRgb8(ci.h)
     const [Lk, a, b] = lab8(rgb)
     const fresh = { rgb, opacity: Lk < 0.3 && Math.hypot(a, b) < 0.05 ? 0.9 : 0.6, boost: 0, name: inkLine(ci, cat), catId: cat.id }
-    if (target === 'new') {
+    if (typeof target === 'string' && target.startsWith('spot:')) {
+      const j = Number(target.slice(5))
+      set({ sepSpots: s.sepSpots.map((p, k) => (k === j ? { ...p, ink: rgb, name: fresh.name, catId: cat.id } : p)) })
+    } else if (target === 'new') {
       editRows((l) => {
         // a new ink goes before a highlight white (that stays last)
         const lastInk = l.length && !l[l.length - 1].base && l[l.length - 1].ink.rgb.every((v) => v === 255) ? l.length - 1 : l.length
@@ -1605,6 +1613,84 @@ export default function App() {
   const dE = res?.sablon ? res.delta_e : null
   const dEText = dE == null ? null : dE < 3 ? L('sangat mirip', 'very close') : dE < 6 ? L('mirip', 'close') : dE < 10 ? L('cukup, bisa tambah warna', 'fair, add a colour') : L('jauh, tambah warna', 'far, add colours')
   const sim = s.sepMethod === 'simulasi'
+  // ---------------------------------------------------------------- spot layers
+  const spotFilms = sepFilms ? sepFilms.filter((f) => f.role === 'spot') : []
+  const hasSpot = (c) => s.sepSpots.some((p) => p.rgb.every((v, k) => Math.abs(v - c[k]) <= 6))
+  const addSpot = (rgb) => {
+    if (s.sepSpots.length >= 8 || hasSpot(rgb)) return
+    // the ink: the closest one of the chosen brand / catalogue, else the colour itself
+    const near = s.sepSet === 'katalog' ? nearestIn(isBrand ? activeCat : activeCat.id === ALL_ID ? everyCat : STD, rgb) : null
+    const cat = near?.ink.from || (s.sepSet === 'katalog' ? (isBrand ? activeCat : activeCat.id === ALL_ID ? null : STD) : null)
+    const p = near && near.dE < 15 && cat ? { rgb, ink: hexToRgb8(near.ink.h), tol: 10, area: false, name: inkLine(near.ink, cat), catId: cat.id } : { rgb, tol: 10, area: false }
+    set({ sepSpots: [...s.sepSpots, p] })
+  }
+  const pipette = typeof window !== 'undefined' && 'EyeDropper' in window
+    ? async () => { try { const r = await new window.EyeDropper().open(); addSpot(hexRgb(r.sRGBHex)) } catch { /* cancelled */ } }
+    : null
+  const editSpot = (j, patch) => set({ sepSpots: s.sepSpots.map((p, k) => (k === j ? { ...p, ...patch } : p)) })
+  const suggestions = (res?.sablon && res.flat_colors ? res.flat_colors : []).filter((c) => !hasSpot(c))
+  const sectionSpots = (
+    <div className="spots">
+      <div className="spots-head">
+        <span>{L('Lapisan spot', 'Spot layers')}</span>
+        <Help text={L('Bagian desain yang tidak boleh jadi titik halftone (logo, tulisan, blok warna) dicetak PADAT dengan tintanya sendiri: film sendiri tanpa titik, di atas underbase padat, film warna lain dikosongkan di situ (knockout) dan spot dilebarkan sedikit (Expand warna) supaya rapat. Dicetak setelah warna simulasi, sebelum highlight putih. Pilih warnanya dari saran (warna rata di desain) atau pipet. Toleransi = seberapa mirip warna desain supaya ikut spot. "Hanya area kuas": spot hanya di bagian yang ditandai Kuas teks (tab Halftone → Lindungi teks), mis. warna logo yang juga ada di gambar.', 'Parts of the design that must not be screened (logos, lettering, colour blocks) print SOLID in their own ink: a film without dots, on a solid underbase, the other films left empty there (knockout) and the spot spread a little (Colour expand) so it closes up. Printed after the simulated colours, before the highlight white. Pick the colour from the suggestions (flat colours of the design) or the pipette. Tolerance = how close a design colour must be to print in the spot. "Brush area only": the spot only where marked with the text brush (Halftone tab → Protect text), e.g. a logo colour that also occurs in the artwork.')} />
+      </div>
+      {s.sepSpots.map((p, j) => {
+        const inkRgb = p.ink || p.rgb
+        const f = spotFilms.find((x) => x.rgb.every((v, k) => v === inkRgb[k]))
+        const c = p.name ? null : catInk(inkRgb)
+        const { title, ref } = splitLine(p.name || (c ? inkLine(c.ink, c.cat) : ''))
+        const open = inkPick === `spot:${j}`
+        return (
+          <React.Fragment key={j}>
+            <div className={'spotcard' + (open ? ' open' : '')}>
+              <span className="spotpair" title={L('Warna di desain → tinta spot', 'Design colour → spot ink')}>
+                <span className="dot" style={{ background: rgbHex(p.rgb) }} />
+                <span className="arrow">→</span>
+                <label className="inksw" style={{ '--c': rgbHex(inkRgb) }} title={L('Klik: warna bebas', 'Click: any colour')}>
+                  <span className="inkno">S{j + 1}</span>
+                  <input type="color" value={rgbHex(inkRgb)} onChange={(e) => editSpot(j, { ink: hexRgb(e.target.value), name: undefined, catId: undefined })} />
+                </label>
+              </span>
+              <div className="inkmain">
+                <div className="inktitle">{title || L('Warna desain', 'Design colour')}</div>
+                <div className="inksub">
+                  {ref && <span className="ref">{ref}</span>}
+                  <span className="mono">{rgbHex(inkRgb).toUpperCase()}</span>
+                  {f ? <span>{Math.round(f.coverage * 100)} %</span> : sepFilms ? <span>{L('tidak ada yang cocok', 'nothing matches')}</span> : null}
+                </div>
+                <div className="spotctl">
+                  <span title={L('Toleransi: seberapa mirip warna desain (ΔE)', 'Tolerance: how close a design colour must be (ΔE)')}>±</span>
+                  <Slider min={2} max={30} step={1} value={p.tol} onCommit={(v) => editSpot(j, { tol: v })} />
+                  <span className="mono tol">{p.tol}</span>
+                  <label className="spotarea" title={L('Hanya di area yang ditandai Kuas teks (Lindungi teks)', 'Only where marked with the text brush (Protect text)')}>
+                    <input type="checkbox" checked={!!p.area} onChange={(e) => { editSpot(j, { area: e.target.checked }); if (e.target.checked && !s.protectText) set({ protectText: true }) }} />
+                    <span>{L('Area kuas', 'Brush area')}</span>
+                  </label>
+                </div>
+              </div>
+              <div className="inkact single">
+                <button className={'ibtn cat' + (open ? ' on' : '')} type="button" title={L('Pilih tinta spot dari katalog (Pantone / merek)', 'Pick the spot ink from a catalogue (Pantone / brand)')}
+                  onClick={() => { setInkPick(open ? null : `spot:${j}`); setPickQ('') }}><Icon name="layers" size={14} /></button>
+                <button className="ibtn del" type="button" title={L('Hapus lapisan spot', 'Remove this spot layer')} onClick={() => set({ sepSpots: s.sepSpots.filter((_, k) => k !== j) })}><Icon name="x" size={13} /></button>
+              </div>
+            </div>
+            {open && catPicker(`spot:${j}`, rgbHex(inkRgb), `${L('Tinta spot', 'Spot ink')} S${j + 1}`)}
+          </React.Fragment>
+        )
+      })}
+      <div className="spotadd">
+        {suggestions.length > 0 && <span className="small">{L('Warna rata di desain:', 'Flat colours in the design:')}</span>}
+        {suggestions.map((c, k) => (
+          <button key={k} type="button" className="sugg" style={{ '--c': rgbHex(c) }} title={L(`Jadikan spot ${rgbHex(c).toUpperCase()}`, `Make ${rgbHex(c).toUpperCase()} a spot`)} disabled={s.sepSpots.length >= 8} onClick={() => addSpot(c)}>
+            <Icon name="plus" size={11} />
+          </button>
+        ))}
+        {pipette && <button className="btn" type="button" disabled={s.sepSpots.length >= 8} title={L('Ambil warna dengan pipet (klik warna logo di pratinjau)', 'Pick a colour with the pipette (click the logo in the preview)')} onClick={pipette}><Icon name="brush" size={14} /><span>{L('Pipet', 'Pipette')}</span></button>}
+        {!suggestions.length && !pipette && <span className="small">{L('Proses desain dulu untuk melihat warna ratanya.', 'Process the design first to see its flat colours.')}</span>}
+      </div>
+    </div>
+  )
   const sectionWarna = (
     <>
       <Row label="Preset" hint={L('Film PRO: dipelajari dari film pecah warna buatan tangan (CorelDRAW) untuk kaos band: 35 LPI, warna titik di atas titik 22,5°, film putih (underbase + highlight) di sudut sendiri 7,5° supaya tidak moire dan tetap rapi bila screen putih sedikit bergeser, putih maks. 85 % di gradasi (gradasi halus), tinta warna kuat, tulisan / logo padat seperti film block. Warna diutamakan sama dengan desain; naikkan Hemat tinta bila ingin lebih hemat. Standar: pengaturan bawaan StudioZea.', 'PRO films: learnt from hand-made film separations (CorelDRAW) for band shirts: 35 LPI, colours dot on dot at 22.5°, the white films (underbase + highlight) on their own 7.5° angle so there is no moiré and the print stays clean when the white screen shifts a little, at most 85 % white in gradients (smooth gradients), strong inks, lettering / logos solid like a block film. Colour comes first; raise the Ink saver to use less ink. Standard: the StudioZea defaults.')}>
@@ -1624,6 +1710,10 @@ export default function App() {
             {allCats.map((c) => <option key={c.id} value={`katalog:${c.id}`}>{c.id === STD_ID ? L('Pantone sablon standar', 'Standard Pantone screen-print') : c.name} · {c.inks.length} {L('warna', 'colours')}</option>)}
             {<option value={`katalog:${ALL_ID}`}>{L('Semua merek', 'All brands')} · {everyCat.inks.length} {L('warna', 'colours')}</option>}
             <option value="impor">{L('+ Impor merek dari Excel (.xlsx)…', '+ Import brands from Excel (.xlsx)…')}</option>
+          </optgroup>
+          <optgroup label={L('Mode proses', 'Process modes')}>
+            <option value="cmyk">{L('CMYK · 4 warna proses', 'CMYK · 4-colour process')}</option>
+            <option value="grayscale">{L('Grayscale / monokrom', 'Grayscale / monochrome')}</option>
           </optgroup>
           <optgroup label={L('Tanpa merek', 'No brand')}>
             {setOpts.filter((o) => o[0] !== 'katalog').map((o) => <option key={o[0]} value={o[0]}>{L(o[1], o[2])}</option>)}
@@ -1663,12 +1753,14 @@ export default function App() {
         </div>
       )}
       <input ref={xlsxRef} type="file" accept=".xlsx" hidden onChange={importXlsx} />
-      {(s.sepSet === 'auto' || s.sepSet === 'katalog') && (
+      {s.sepSet === 'cmyk' && <p className="small modenote">{L('CMYK: tinta proses transparan (Cyan, Magenta, Yellow, Black) yang bercampur saat menumpuk. Sudut standar C 15°, M 75°, Y 0°, K 45° (roset); di kaos gelap otomatis dengan underbase dan highlight putih di 30°. Paling pas di kaos putih / terang.', 'CMYK: transparent process inks (cyan, magenta, yellow, black) that mix where they overlap. Standard angles C 15°, M 75°, Y 0°, K 45° (rosette); on dark shirts an underbase and highlight white at 30°. Best on white / light shirts.')}</p>}
+      {s.sepSet === 'grayscale' && <p className="small modenote">{L('Grayscale: hanya terang-gelap desain yang dicetak. 1 tinta = putih saja di kaos gelap (tanpa underbase) atau hitam saja di kaos terang; 2–4 = abu-abu bertingkat. Warna tinta bisa diganti (mis. monokrom merah). Angka kemiripan di sini hanya terang-gelap.', 'Grayscale: only the design\'s light and dark are printed. 1 ink = white alone on dark shirts (no underbase) or black alone on light ones; 2–4 = grey steps. The ink colour can be changed (e.g. red monochrome). The match score here is lightness only.')}</p>}
+      {(s.sepSet === 'auto' || s.sepSet === 'katalog' || s.sepSet === 'grayscale') && (
         <Row label={L('Jumlah warna', 'Colours')}
           hint={L('Jumlah tinta di atas underbase (highlight putih ikut dihitung). Lebih banyak = lebih mirip desain, tapi lebih banyak screen. Dipilih otomatis supaya semua warna desain bisa dicapai; warna yang sama dengan kaos tidak perlu tinta.', 'Inks on top of the underbase (the highlight white counts). More = closer to the design, but more screens. Chosen automatically so every design colour can be reached; colours equal to the shirt need no ink.')}
           note={s.sepInks.length ? L('Tinta diatur manual', 'Inks set by hand') : null}>
-          <Slider min={1} max={12} step={1} value={s.sepInks.length || s.sepColors} onCommit={(v) => set({ sepColors: v, sepInks: [], sepBaseAfter: 0 })} />
-          <NumField className="short" value={s.sepInks.length || s.sepColors} min={1} max={12} step={1} digits={0} onCommit={(v) => set({ sepColors: v, sepInks: [], sepBaseAfter: 0 })} />
+          <Slider min={1} max={s.sepSet === 'grayscale' ? 4 : 12} step={1} value={s.sepInks.length || (s.sepSet === 'grayscale' ? Math.min(s.sepColors, 4) : s.sepColors)} onCommit={(v) => set({ sepColors: v, sepInks: [], sepBaseAfter: 0 })} />
+          <NumField className="short" value={s.sepInks.length || (s.sepSet === 'grayscale' ? Math.min(s.sepColors, 4) : s.sepColors)} min={1} max={s.sepSet === 'grayscale' ? 4 : 12} step={1} digits={0} onCommit={(v) => set({ sepColors: v, sepInks: [], sepBaseAfter: 0 })} />
         </Row>
       )}
       <div className="inklist">
@@ -1760,6 +1852,7 @@ export default function App() {
         {inkRows.length > 0 && <p className="small">{L('↑ ↓ mengatur urutan cetak (underbase juga bisa dipindah, mis. abu dicetak sebelum underbase). Klik kotak warna untuk warna bebas, atau', '↑ ↓ set the print order (the underbase can move too, e.g. grey before it). Click a swatch for any colour, or')} <Icon name="layers" size={12} /> {L('untuk tinta Pantone / merek mana pun.', 'for a Pantone / any brand ink.')}
           {sim && L(' +% = boost tinta.', ' +% = ink boost.')}</p>}
       </div>
+      {s.sepMethod !== 'spot' && sectionSpots}
       {dE != null && (
         <Row label={L('Kemiripan', 'Match')} hint={L('Selisih warna rata-rata antara desain dan simulasi hasil cetak (ΔE, dilihat dari jarak dekat). Di bawah 3 hampir tidak terlihat, di bawah 6 mirip. Simulasi memakai titik film yang sebenarnya, jadi pratinjau = perkiraan hasil cetak.', 'Average colour difference between the design and the simulated print (ΔE, seen from close by). Below 3 hardly visible, below 6 close. The simulation uses the real film dots, so the preview is what the print should look like.')}
           note={dEText}>

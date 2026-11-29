@@ -77,6 +77,12 @@ pub enum InkSet {
     /// chart, the standard Pantone screen-printing colours): the best `colors` of them
     /// for the design. With `Method::Spot`: each design colour gets one catalogue ink
     Katalog,
+    /// four-colour process: yellow, magenta, cyan, black (transparent inks) at the
+    /// standard angles (C 15, M 75, Y 0, K 45); underbase + highlight white on dark shirts
+    Cmyk,
+    /// lightness only: 1 ink (white on dark shirts, black on light ones) or up to 4
+    /// greys (`colors`), the hue of the design is not matched
+    Grayscale,
 }
 
 /// how the halftone films of simulated process are screened
@@ -171,6 +177,9 @@ pub struct SepSettings {
     /// one must make the match clearly better (`EXTRA_COST`) than a brand ink
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub palette_extra: Vec<[u8; 3]>,
+    /// spot colours printed solid on their own films (simulated / index method)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spots: Vec<SpotLayer>,
     /// angle of the white films (underbase and highlight white) when they should not
     /// share the colours' screen (e.g. 15 deg away, as in hand-made film separations:
     /// a shifted white screen gives no moire with the colours). None = the colour angle
@@ -201,6 +210,7 @@ impl Default for SepSettings {
             strong_inks: false,
             palette: Vec::new(),
             palette_extra: Vec::new(),
+            spots: Vec::new(),
             white_angle: None,
         }
     }
@@ -268,6 +278,27 @@ pub enum Role {
     Ink,
     /// highlight white, printed last
     Highlight,
+    /// a spot colour (`SepSettings::spots`): solid, on its own film
+    Spot,
+}
+
+/// a spot colour in a simulated / index separation: the design pixels close to `rgb`
+/// (within `tol`, ΔE) print solid in `ink` (default `rgb`) on their own film, on a
+/// solid underbase, and the other films leave them out. For logos and lettering that
+/// must not be screened. `area`: only inside the brush / "Lindungi teks" mask
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpotLayer {
+    pub rgb: [u8; 3],
+    #[serde(default)]
+    pub ink: Option<[u8; 3]>,
+    #[serde(default = "default_spot_tol")]
+    pub tol: f32,
+    #[serde(default)]
+    pub area: bool,
+}
+
+fn default_spot_tol() -> f32 {
+    10.0
 }
 
 /// a film: which ink, and where it prints (packed bits, row major)
@@ -338,6 +369,8 @@ pub struct Separation {
     /// mean colour difference (OKLab x 100, about Delta E) between the design and the
     /// simulated print, both averaged over one halftone cell, where the design prints
     pub delta_e: f32,
+    /// flat colours of the design (logos, blocks): suggestions for spot layers
+    pub flat_colors: Vec<[u8; 3]>,
 }
 
 // ---------------------------------------------------------------- colour
@@ -453,6 +486,8 @@ struct Model {
     /// smallest coverage that prints (smaller dots are cleaned from the film): the
     /// model counts less as nothing, so the solver picks mixes that really print
     cmin: f32,
+    /// grayscale: only the lightness is matched
+    gray: bool,
 }
 
 impl Model {
@@ -469,6 +504,7 @@ impl Model {
             white_free: false,
             hl: None,
             cmin: 0.0,
+            gray: false,
         }
     }
 
@@ -478,6 +514,16 @@ impl Model {
         let t = oklab(c.map(lin));
         let k = 1.0 + self.boost;
         [t[0], t[1] * k, t[2] * k]
+    }
+
+    /// the difference the solver minimises (grayscale: lightness only)
+    #[inline]
+    fn diff2(&self, p: [f32; 3], t: [f32; 3]) -> f32 {
+        if self.gray {
+            (p[0] - t[0]) * (p[0] - t[0])
+        } else {
+            dist2(p, t)
+        }
     }
 
     #[inline]
@@ -928,7 +974,7 @@ pub fn preset_inks(set: InkSet, shirt: [f32; 3], highlight: bool) -> (Vec<Ink>, 
     let base = needs_underbase(shirt);
     let dark = sh[0] < 0.45;
     let mut rgb: Vec<[u8; 3]> = match set {
-        InkSet::Auto | InkSet::Katalog => return (Vec::new(), 0),
+        InkSet::Auto | InkSet::Katalog | InkSet::Cmyk | InkSet::Grayscale => return (Vec::new(), 0),
         InkSet::Dasar | InkSet::DasarAbuDulu => vec![KUNING, MERAH, MAGENTA, BIRU, CYAN, HIJAU],
         InkSet::Hemat => vec![KUNING, MERAH, BIRU],
         InkSet::Gelap => vec![EMAS, ORANYE, MERAH_API, MARUN],
@@ -1279,7 +1325,7 @@ fn cost(m: &Model, x: &[f32], t: [f32; 3]) -> f32 {
     let p = oklab(m.avg(x[0], &x[1..]));
     // a tiny price for ink keeps unneeded inks (and base) at zero
     let ink: f32 = x[1..].iter().sum::<f32>() + 0.5 * x[0];
-    dist2(p, t) + m.ink_cost * ink
+    m.diff2(p, t) + m.ink_cost * ink
 }
 
 /// coverages whose print is closest to `t`: coordinate descent with golden section
@@ -1367,14 +1413,33 @@ const ROSET: [f64; 12] = [30.0, 60.0, 15.0, 45.0, 75.0, 22.5, 52.5, 7.5, 37.5, 6
 /// lettering prints in the nearest ink, solid).
 pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
     let (w, h) = (p.w, p.h);
+    let dpi = s.dpi;
     let shirt = shirt_rgb(&s.shirt);
-    let base = sep.underbase.unwrap_or_else(|| needs_underbase(shirt)).then_some(sep.base_opacity);
+    // CMYK is screened as a rosette: every film on its own angle, dots independent
+    let cmyk = sep.ink_set == InkSet::Cmyk;
+    let sep_owned;
+    let sep = if cmyk && sep.dot_style != DotStyle::Roset {
+        sep_owned = SepSettings { dot_style: DotStyle::Roset, ..sep.clone() };
+        &sep_owned
+    } else {
+        sep
+    };
+    let gray = sep.ink_set == InkSet::Grayscale;
+    // spot layers: the pixels that print solid in a spot ink (j + 1; 0 = none); the
+    // other inks are chosen and solved without them
+    let spot_px = if matches!(sep.method, Method::Simulasi | Method::Index) { spot_map(p, &sep.spots) } else { None };
+    let sample = spot_px.as_ref().map(|m| without_spots(p, m));
+    let pi = sample.as_ref().unwrap_or(p);
     let (inks, base_after) = if !sep.inks.is_empty() {
         (sep.inks.clone(), sep.base_after.min(sep.inks.len()))
+    } else if cmyk {
+        (cmyk_inks(shirt, sep.highlight), 0)
+    } else if gray {
+        (gray_inks(shirt, sep.colors), 0)
     } else if sep.ink_set == InkSet::Katalog && !sep.palette.is_empty() {
         let spot = sep.method == Method::Spot;
-        let brand = catalog_inks(p, shirt, sep.colors, sep.highlight, &sep.palette, &[], spot);
-        let mixed = if sep.palette_extra.is_empty() { Vec::new() } else { catalog_inks(p, shirt, sep.colors, sep.highlight, &sep.palette, &sep.palette_extra, spot) };
+        let brand = catalog_inks(pi, shirt, sep.colors, sep.highlight, &sep.palette, &[], spot);
+        let mixed = if sep.palette_extra.is_empty() { Vec::new() } else { catalog_inks(pi, shirt, sep.colors, sep.highlight, &sep.palette, &sep.palette_extra, spot) };
         // extra (non-brand) inks only when the print model says they really help: the
         // quick choice above can trade a brand ink for a helper colour (cream, light
         // grey) that prints no better
@@ -1383,7 +1448,7 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
             brand
         } else {
             let base = sep.underbase.unwrap_or_else(|| needs_underbase(shirt)).then_some(sep.base_opacity);
-            let (eb, em) = (ink_set_error(p, shirt, base, &brand, sep, s.dpi), ink_set_error(p, shirt, base, &mixed, sep, s.dpi));
+            let (eb, em) = (ink_set_error(pi, shirt, base, &brand, sep, s.dpi), ink_set_error(pi, shirt, base, &mixed, sep, s.dpi));
             if em < eb * (1.0 - EXTRA_GAIN) {
                 mixed
             } else {
@@ -1392,16 +1457,24 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
         };
         (inks, 0)
     } else if sep.ink_set == InkSet::Auto || sep.ink_set == InkSet::Katalog {
-        (auto_inks_with(p, shirt, sep.colors, sep.highlight, sep.strong_inks), 0)
+        (auto_inks_with(pi, shirt, sep.colors, sep.highlight, sep.strong_inks), 0)
     } else {
         preset_inks(sep.ink_set, shirt, sep.highlight)
     };
-    let dpi = s.dpi;
+    // grayscale with one white ink: the white is the print, no base under it
+    let one_white = gray && inks.len() == 1 && inks[0].rgb == [255, 255, 255];
+    let base = (!one_white && sep.underbase.unwrap_or_else(|| needs_underbase(shirt))).then_some(sep.base_opacity);
     // design opacity, with the texture fade
     let alpha: Vec<f32> = match crate::distress::fade(s, w, h, 0, 0) {
         Some(f) => p.alpha.iter().zip(&f).map(|(a, b)| a * b).collect(),
         None => p.alpha.clone(),
     };
+    // the inks' films leave the spot areas out
+    let alpha_ink: Vec<f32> = match &spot_px {
+        Some(sp) => alpha.par_iter().zip(sp.par_iter()).map(|(&a, &v)| if v > 0 { 0.0 } else { a }).collect(),
+        None => Vec::new(),
+    };
+    let alpha_ink: &[f32] = if spot_px.is_some() { &alpha_ink } else { &alpha };
     let solid = p.solid.as_ref().filter(|_| s.protect_text);
     let k = mindot_px(dpi).max(1);
     // coverage per film (underbase first, then the inks used), 0..1 as u8; inks that
@@ -1410,11 +1483,11 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
     let (m, mut cov) = loop {
         let used: Vec<Ink> = keep.iter().map(|&i| inks[i]).collect();
         let m = model_of(shirt, base, &used, keep.iter().filter(|&&i| i < base_after).count(), sep, dpi);
-        let cov = coverages(p, &alpha, solid, &m, &used, sep, k);
+        let cov = coverages(p, alpha_ink, solid, &m, &used, sep, k);
         if sep.drop_below > 0.0 && keep.len() == inks.len() && keep.len() > 1 {
             // dots smaller than the printable minimum are cleaned from the film anyway
             let min_cov = if sep.method == Method::Simulasi { (minarea_px(dpi) as f64 / (dpi / sep.lpi).powi(2) * 255.0).min(128.0) as u8 } else { 0 };
-            let area = alpha.par_iter().map(|&a| a as f64).sum::<f64>().max(1.0);
+            let area = alpha_ink.par_iter().map(|&a| a as f64).sum::<f64>().max(1.0);
             let share: Vec<f64> = cov[1..].par_iter().map(|c| c.iter().filter(|&&v| v >= min_cov).map(|&v| v as u64).sum::<u64>() as f64 / 255.0 / area).collect();
             let kept: Vec<usize> = keep.iter().zip(&share).filter(|(_, &u)| u * 100.0 >= sep.drop_below as f64).map(|(&i, _)| i).collect();
             if !kept.is_empty() && kept.len() < keep.len() {
@@ -1442,8 +1515,45 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
         // the white films only (underbase and highlight): a hole in the base under an
         // ink just darkens that spot a little, while a hole in an ink over the base shows
         // a white speck (a red logo with texture would get white dots)
-        cap_gradients(&mut cov, p, &alpha, flat.as_deref(), w, h, dpi, sep, |f| (f == 0 || is_hl(f - 1)).then_some(sep.max_dot));
+        cap_gradients(&mut cov, p, alpha_ink, flat.as_deref(), w, h, dpi, sep, |f| (f == 0 || is_hl(f - 1)).then_some(sep.max_dot));
     }
+    // spot layers: their own solid films after the colour inks (before the highlight
+    // white), the base solid under them
+    let hl_old = ni > 0 && is_hl(ni - 1);
+    let mut src: Vec<Option<usize>> = keep.iter().map(|&i| Some(i)).collect();
+    let (used, m, ni) = match &spot_px {
+        Some(sp) => {
+            let active: Vec<usize> = (0..sep.spots.len()).filter(|&j| sp.par_iter().any(|&v| v as usize == j + 1)).collect();
+            if active.is_empty() {
+                (used, m, ni)
+            } else {
+                let pos = if hl_old { ni - 1 } else { ni };
+                let mut used2 = used.clone();
+                let mut inv = m.inv.clone();
+                for (k, &j) in active.iter().enumerate() {
+                    let sl = &sep.spots[j];
+                    used2.insert(pos + k, Ink::new(sl.ink.unwrap_or(sl.rgb), 0.9));
+                    src.insert(pos + k, None);
+                    inv.insert(pos + k, false);
+                    cov.insert(1 + pos + k, sp.par_iter().map(|&v| if v as usize == j + 1 { 255 } else { 0 }).collect());
+                }
+                if base.is_some() {
+                    cov[0].par_iter_mut().zip(sp.par_iter()).for_each(|(c, &v)| {
+                        if v > 0 {
+                            *c = 255;
+                        }
+                    });
+                }
+                let mut m2 = model_of(shirt, base, &used2, m.base_after, sep, dpi);
+                m2.inv = inv;
+                let n2 = used2.len();
+                (used2, m2, n2)
+            }
+        }
+        None => (used, m, ni),
+    };
+    let is_spot = |i: usize| src[i].is_none();
+    let is_hl = |i: usize| base.is_some() && i + 1 == ni && used[i].rgb == [255, 255, 255] && !is_spot(i);
     // expand: the colour films a little wider (trapping); never the highlight white
     if sep.expand_px > 0 {
         let d = 2 * sep.expand_px + 1;
@@ -1462,9 +1572,15 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
         .into_iter()
         .map(|f| {
             let c = &cov[f];
+            let spot_f = f > 0 && is_spot(f - 1);
             let inverted = f > 0 && m.inv[f - 1];
             let white = f == 0 || is_hl(f - 1);
-            let angle = if f > 0 && sep.dot_style == DotStyle::Roset {
+            let angle = if cmyk && white {
+                // the white films between the process angles (15 deg from C and K)
+                sep.white_angle.unwrap_or(30.0).rem_euclid(180.0)
+            } else if let Some(a) = (cmyk && f > 0).then(|| cmyk_angle(used[f - 1].rgb)).flatten() {
+                a
+            } else if f > 0 && sep.dot_style == DotStyle::Roset {
                 (sep.angle + ROSET[(f - 1) % ROSET.len()]).rem_euclid(180.0)
             } else if white && m.white_free {
                 sep.white_angle.unwrap_or(sep.angle).rem_euclid(180.0)
@@ -1472,7 +1588,7 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
                 sep.angle
             };
             let mut bits: Vec<bool> = match sep.method {
-                Method::Simulasi => {
+                Method::Simulasi if !spot_f => {
                     // an inverted film prints where the threshold is above 1 - coverage
                     let t: Vec<f32> = c.iter().map(|&v| if inverted { 1.0 - v as f32 / 255.0 } else { v as f32 / 255.0 }).collect();
                     let grid = choose_grid(dpi, sep.lpi, angle);
@@ -1499,20 +1615,175 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
             let (role, ink, src) = if f == 0 {
                 (Role::Underbase, Ink::new([255, 255, 255], sep.base_opacity), None)
             } else {
-                (if is_hl(f - 1) { Role::Highlight } else { Role::Ink }, used[f - 1], Some(keep[f - 1]))
+                (
+                    if spot_f {
+                        Role::Spot
+                    } else if is_hl(f - 1) {
+                        Role::Highlight
+                    } else {
+                        Role::Ink
+                    },
+                    used[f - 1],
+                    src[f - 1],
+                )
             };
-            let angle = (sep.method == Method::Simulasi).then_some(angle);
+            let angle = (sep.method == Method::Simulasi && !spot_f).then_some(angle);
             Film { role, ink, src, angle, inverted, bits: Bits::from_bools(&bits, w, h) }
         })
         .collect();
     let preview = simulate(&m, &films, w, h);
 
-    let delta_e = delta_e(p, &alpha, shirt, &preview, w, h, ((2.0 * dpi / sep.lpi).round() as usize).max(2));
-    Separation { w, h, inks, base_after, films, preview, delta_e }
+    let delta_e = delta_e(p, &alpha, shirt, &preview, w, h, ((2.0 * dpi / sep.lpi).round() as usize).max(2), gray);
+    let flat_colors = flat_colors(p, shirt);
+    Separation { w, h, inks, base_after, films, preview, delta_e, flat_colors }
 }
 
 /// the print model for the inks `used` (print order, `base_after` of them before the
 /// base) and the separation's method and dot style
+/// process inks (transparent, so they mix like process colours) and their angles
+const CMYK_INKS: [([u8; 3], f32, f64); 4] = [([255, 237, 0], 0.15, 0.0), ([236, 0, 140], 0.15, 75.0), ([0, 158, 224], 0.15, 15.0), ([35, 31, 32], 0.85, 45.0)];
+
+/// CMYK: yellow, magenta, cyan, black; on dark shirts the highlight white last
+fn cmyk_inks(shirt: [f32; 3], highlight: bool) -> Vec<Ink> {
+    let mut v: Vec<Ink> = CMYK_INKS.iter().map(|&(c, o, _)| Ink::new(c, o)).collect();
+    if needs_underbase(shirt) && highlight {
+        v.push(Ink::new([255, 255, 255], 0.85));
+    }
+    v
+}
+
+/// the standard angle of a process ink
+fn cmyk_angle(rgb: [u8; 3]) -> Option<f64> {
+    CMYK_INKS.iter().find(|c| c.0 == rgb).map(|c| c.2)
+}
+
+/// grayscale: `n` (1..4) inks. Dark shirt: white alone (no base), else greys + the
+/// highlight white on a base; light shirt: black alone, else greys + black
+fn gray_inks(shirt: [f32; 3], n: usize) -> Vec<Ink> {
+    let g = |v: u8| Ink::new([v, v, v], 0.8);
+    if needs_underbase(shirt) {
+        let greys: &[u8] = match n.clamp(1, 4) {
+            1 => &[],
+            2 => &[150],
+            3 => &[110, 180],
+            _ => &[90, 140, 195],
+        };
+        greys.iter().map(|&v| g(v)).chain([Ink::new([255, 255, 255], 0.85)]).collect()
+    } else {
+        let greys: &[u8] = match n.clamp(1, 4) {
+            1 => &[],
+            2 => &[140],
+            3 => &[190, 120],
+            _ => &[205, 160, 110],
+        };
+        greys.iter().map(|&v| g(v)).chain([Ink::new([16, 24, 32], 0.9)]).collect()
+    }
+}
+
+/// spot layers: per pixel the closest spot colour within its tolerance (j + 1), 0 =
+/// none; specks under 3 px (a colour that happens to occur in a photo) are left out
+fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
+    if spots.is_empty() {
+        return None;
+    }
+    let (w, h) = (p.w, p.h);
+    let labs: Vec<[f32; 3]> = spots.iter().map(|s| oklab(s.rgb.map(|v| lin(v as f32 / 255.0)))).collect();
+    let mask = p.solid.as_deref();
+    let mut m: Vec<u8> = (0..w * h)
+        .into_par_iter()
+        .map(|q| {
+            if p.alpha[q] < 0.5 {
+                return 0;
+            }
+            let c = oklab([p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]].map(lin));
+            let mut best = (f32::MAX, 0u8);
+            for (j, sl) in spots.iter().enumerate().take(250) {
+                if sl.area && !mask.is_some_and(|m| m[q] >= 0.5) {
+                    continue;
+                }
+                let d = dist2(c, labs[j]).sqrt() * 100.0;
+                if d <= sl.tol && d < best.0 {
+                    best = (d, j as u8 + 1);
+                }
+            }
+            best.1
+        })
+        .collect();
+    for j in 1..=spots.len().min(250) as u8 {
+        let b: Vec<u8> = m.par_iter().map(|&v| if v == j { 255 } else { 0 }).collect();
+        let open = max_filter(&min_filter(&b, w, h, 3), w, h, 3);
+        m.par_iter_mut().zip(open.par_iter()).for_each(|(v, &o)| {
+            if *v == j && o == 0 {
+                *v = 0;
+            }
+        });
+    }
+    Some(m)
+}
+
+/// a smaller copy of the design without the spot areas, for choosing the other inks
+fn without_spots(p: &Prepared, sp: &[u8]) -> Prepared {
+    let st = (((p.w * p.h) as f64 / 600_000.0).sqrt().ceil() as usize).max(1);
+    let (w, h) = (p.w.div_ceil(st), p.h.div_ceil(st));
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut alpha = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let q = (y * st) * p.w + x * st;
+            rgb.extend_from_slice(&p.rgb[q * 3..q * 3 + 3]);
+            alpha.push(if sp[q] > 0 { 0.0 } else { p.alpha[q] });
+        }
+    }
+    Prepared { w, h, pre_w: w, src_box: p.src_box, rgb, alpha, bg: None, bg_used: None, solid: None }
+}
+
+/// the flat colours of a design (areas of one colour: logos, lettering, blocks), most
+/// common first, at most 8, not the shirt colour: suggestions for spot layers
+pub fn flat_colors(p: &Prepared, shirt: [f32; 3]) -> Vec<[u8; 3]> {
+    let (w, h) = (p.w, p.h);
+    if w < 3 || h < 3 {
+        return Vec::new();
+    }
+    let st = (((w * h) as f64 / 400_000.0).sqrt().ceil() as usize).max(1);
+    let mut bins: std::collections::HashMap<u16, ([f64; 3], u32)> = std::collections::HashMap::new();
+    let mut opaque = 0u32;
+    for y in (1..h - 1).step_by(st) {
+        for x in (1..w - 1).step_by(st) {
+            let q = y * w + x;
+            if p.alpha[q] < 0.5 {
+                continue;
+            }
+            opaque += 1;
+            let c = &p.rgb[q * 3..q * 3 + 3];
+            let flat = [q - 1, q + 1, q - w, q + w].iter().all(|&n| p.alpha[n] >= 0.5 && (0..3).all(|k| (p.rgb[n * 3 + k] - c[k]).abs() < 0.02));
+            if !flat {
+                continue;
+            }
+            let key = c.iter().fold(0u16, |a, &v| (a << 5) | ((v.clamp(0.0, 1.0) * 31.0).round() as u16));
+            let e = bins.entry(key).or_insert(([0.0; 3], 0));
+            for k in 0..3 {
+                e.0[k] += c[k] as f64;
+            }
+            e.1 += 1;
+        }
+    }
+    let sh = oklab(shirt.map(lin));
+    let mut v: Vec<([f32; 3], u32)> = bins.into_values().filter(|b| b.1 as f64 >= opaque as f64 * 0.003).map(|(s, n)| (s.map(|x| (x / n as f64) as f32), n)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    for (c, _) in v {
+        let l = oklab(c.map(lin));
+        if dist2(l, sh) < NEAR_SHIRT * NEAR_SHIRT || out.iter().any(|o| dist2(oklab(o.map(lin)), l) < 0.05 * 0.05) {
+            continue;
+        }
+        out.push(c);
+        if out.len() == 8 {
+            break;
+        }
+    }
+    out.into_iter().map(|c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect()
+}
+
 /// extra inks are kept when the design prints at least this much closer with them
 const EXTRA_GAIN: f32 = 0.04;
 
@@ -1534,7 +1805,7 @@ fn ink_set_error(p: &Prepared, shirt: [f32; 3], base: Option<f32>, inks: &[Ink],
             if sep.method == Method::Simulasi {
                 let t = m.target(c);
                 let x = solve(&m, t, &warm);
-                dist2(oklab(m.avg(x[0], &x[1..])), t).sqrt()
+                m.diff2(oklab(m.avg(x[0], &x[1..])), t).sqrt()
             } else {
                 nearest(&m, c, &mut vec![0f32; 1 + inks.len()])
             }
@@ -1552,6 +1823,7 @@ fn model_of(shirt: [f32; 3], base: Option<f32>, used: &[Ink], base_after: usize,
         m.cmin = (minarea_px(dpi) as f64 / (dpi / sep.lpi).powi(2)).min(0.5) as f32;
     }
     m.boost = sep.boost;
+    m.gray = sep.ink_set == InkSet::Grayscale;
     // hemat tinta: up to ~0.8 dE (OKLab x 100) of colour traded for a full layer of ink
     m.ink_cost = 2e-5 + sep.ink_saver * 2.4e-4;
     m.hl = (base.is_some() && used.last().is_some_and(|i| i.rgb == [255, 255, 255])).then(|| used.len() - 1);
@@ -1676,14 +1948,14 @@ const SOLID_TEXT_MAX: f32 = 0.09;
 fn nearest(m: &Model, c: [f32; 3], out: &mut [f32]) -> f32 {
     let t = m.target(c);
     out.iter_mut().for_each(|v| *v = 0.0);
-    let mut best = dist2(oklab(m.shirt), t);
+    let mut best = m.diff2(oklab(m.shirt), t);
     let mut pick = None;
     let mut x = vec![0f32; out.len()];
     for k in 0..m.inks.len() {
         x.iter_mut().for_each(|v| *v = 0.0);
         x[0] = if m.base.is_some() { 1.0 } else { 0.0 };
         x[1 + k] = 1.0;
-        let d = dist2(oklab(m.mix(x[0], &x[1..])), t);
+        let d = m.diff2(oklab(m.mix(x[0], &x[1..])), t);
         if d < best {
             best = d;
             pick = Some(k);
@@ -1899,7 +2171,7 @@ fn simulate(m: &Model, films: &[Film], w: usize, h: usize) -> Vec<u8> {
 /// both averaged over `cell` x `cell` blocks (two halftone cells: what the eye sees
 /// from a little distance), over
 /// the blocks where the design prints
-fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h: usize, cell: usize) -> f32 {
+fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h: usize, cell: usize, gray: bool) -> f32 {
     let sh = shirt.map(lin);
     let (bw, bh) = (w.div_ceil(cell), h.div_ceil(cell));
     let r: Vec<(f64, f64)> = (0..bh)
@@ -1923,7 +2195,8 @@ fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h
                 if cov / nn < 0.5 {
                     continue;
                 }
-                let d = dist2(oklab(a.map(|v| v / nn)), oklab(b.map(|v| v / nn))).sqrt();
+                let (oa, ob) = (oklab(a.map(|v| v / nn)), oklab(b.map(|v| v / nn)));
+                let d = if gray { (oa[0] - ob[0]).abs() } else { dist2(oa, ob).sqrt() };
                 sum += d as f64;
                 cnt += 1.0;
             }

@@ -286,6 +286,7 @@ fn white_films_on_their_own_angle() {
         match f.role {
             Role::Underbase | Role::Highlight => assert_eq!(f.angle, Some(7.5), "{:?}", f.role),
             Role::Ink => assert_eq!(f.angle, Some(22.5)),
+            Role::Spot => assert_eq!(f.angle, None),
         }
     }
     assert!(r.delta_e < 10.0, "dE {}", r.delta_e);
@@ -605,4 +606,60 @@ fn brand_gets_extra_inks_only_where_it_lacks_a_colour() {
     // the full catalogue as the brand: nothing to add
     let full = separate(&p, &settings(Shirt::Hitam), &sep(KATALOG.to_vec()));
     assert!(full.inks.iter().all(|i| KATALOG.contains(&i.rgb)));
+}
+
+/// a spot layer: the red patch prints solid on its own film (no dots), on a solid base,
+/// and the other ink films are empty there
+#[test]
+fn spot_layer_prints_solid_on_its_own_film() {
+    use studiozea_engine::sablon::SpotLayer;
+    let p = design();
+    let red = [217, 20, 20];
+    let sep = SepSettings { spots: vec![SpotLayer { rgb: red, ink: Some([0xda, 0x29, 0x1c]), tol: 10.0, area: false }], lpi: 35.0, angle: 22.5, ..Default::default() };
+    let r = separate(&p, &settings(Shirt::Hitam), &sep);
+    let roles: Vec<(Role, [u8; 3])> = r.films.iter().map(|f| (f.role, f.ink.rgb)).collect();
+    println!("{roles:?} dE {:.2}", r.delta_e);
+    let spot = r.films.iter().find(|f| f.role == Role::Spot).expect("a spot film");
+    assert_eq!(spot.ink.rgb, [0xda, 0x29, 0x1c]);
+    assert!(spot.angle.is_none());
+    // the red patch: x 8..60, y 8..80 (240 x 160 design); its inside is solid spot
+    let w = p.w;
+    let inside: Vec<usize> = (20..70).flat_map(|y| (20..50).map(move |x| y * w + x)).collect();
+    assert!(inside.iter().all(|&q| spot.bits.get(q)), "solid spot");
+    let base = r.films.iter().find(|f| f.role == Role::Underbase).unwrap();
+    assert!(inside.iter().all(|&q| base.bits.get(q)), "solid base under the spot");
+    for f in r.films.iter().filter(|f| f.role == Role::Ink || f.role == Role::Highlight) {
+        assert!(inside.iter().all(|&q| !f.bits.get(q)), "{:?} knocked out", f.ink.rgb);
+    }
+    // nothing of the spot outside the red patch (the yellow / blue / white patches)
+    assert!((20..70).flat_map(|y| (80..230).map(move |x| y * w + x)).all(|q| !spot.bits.get(q)));
+    // the spot is printed after the colours, before the highlight white
+    let pos = |role| r.films.iter().position(|f| f.role == role);
+    assert!(pos(Role::Spot) < pos(Role::Highlight));
+}
+
+/// CMYK: the four process inks at their standard angles; grayscale: one white film on
+/// black (no base), one black film on white, neutral greys with more inks
+#[test]
+fn cmyk_and_grayscale_modes() {
+    let p = design();
+    let cmyk = SepSettings { ink_set: InkSet::Cmyk, lpi: 35.0, angle: 22.5, drop_below: 0.0, ..Default::default() };
+    let r = separate(&p, &settings(Shirt::Putih), &cmyk);
+    let mut angles: Vec<i32> = r.films.iter().filter_map(|f| f.angle.map(|a| a.round() as i32)).collect();
+    angles.sort();
+    println!("cmyk {:?} angles {angles:?} dE {:.2}", r.films.iter().map(|f| f.ink.rgb).collect::<Vec<_>>(), r.delta_e);
+    assert_eq!(r.films.len(), 4);
+    assert_eq!(angles, vec![0, 15, 45, 75]);
+    assert!(r.delta_e < 6.0, "dE {}", r.delta_e);
+    let gray = |shirt, n| separate(&p, &settings(shirt), &SepSettings { ink_set: InkSet::Grayscale, colors: n, lpi: 35.0, angle: 22.5, drop_below: 0.0, ..Default::default() });
+    let g = gray(Shirt::Hitam, 1);
+    assert_eq!(g.films.len(), 1);
+    assert_eq!((g.films[0].role, g.films[0].ink.rgb), (Role::Ink, [255, 255, 255]));
+    let g = gray(Shirt::Putih, 1);
+    assert_eq!(g.films.len(), 1);
+    assert!(g.films[0].ink.rgb.iter().all(|&v| v < 40));
+    let g = gray(Shirt::Putih, 3);
+    println!("gray 3 {:?} dE {:.2}", g.films.iter().map(|f| f.ink.rgb).collect::<Vec<_>>(), g.delta_e);
+    assert!(g.films.iter().all(|f| f.ink.rgb[0] == f.ink.rgb[1] || f.ink.rgb.iter().all(|&v| v < 40)));
+    assert!(g.delta_e < 4.0, "lightness dE {}", g.delta_e);
 }

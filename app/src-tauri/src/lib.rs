@@ -1466,6 +1466,8 @@ struct SepResult {
     base_after: usize,
     /// colour difference design vs simulated print (about Delta E)
     delta_e: f32,
+    /// flat colours of the design (spot layer suggestions)
+    flat_colors: Vec<[u8; 3]>,
     ms: u128,
     bg: Option<[u8; 3]>,
     bg_used: Option<(f32, bool)>,
@@ -1521,11 +1523,11 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
             .map(|fm| FilmInfo { role: fm.role, rgb: fm.ink.rgb, opacity: fm.ink.opacity, coverage: fm.bits.coverage(), src: fm.src, angle: fm.angle, inverted: fm.inverted })
             .collect();
         let job = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle };
-        Ok(Some((job, infos, r.inks, r.base_after, r.delta_e, prep)))
+        Ok(Some((job, infos, r.inks, r.base_after, r.delta_e, r.flat_colors, prep)))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let Some((sj, films, inks, base_after, delta_e, prep)) = r else {
+    let Some((sj, films, inks, base_after, delta_e, flat_colors, prep)) = r else {
         return Err(tr!("Dibatalkan (pengaturan berubah)", "Cancelled (settings changed)"));
     };
     let (w, h, dpi) = (sj.plan.w, sj.plan.h, sj.dpi);
@@ -1551,6 +1553,7 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
         inks,
         base_after,
         delta_e,
+        flat_colors,
         ms: t0.elapsed().as_millis(),
         bg: prep.bg.map(|b| b.map(|v| (v * 255.0).round() as u8)),
         bg_used: prep.bg_used,

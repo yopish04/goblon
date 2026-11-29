@@ -157,6 +157,11 @@ struct Args {
     /// nothing close enough, e.g. the standard Pantone list next to a brand
     #[arg(long)]
     palet_tambahan: Option<PathBuf>,
+    /// with --sablon: a spot colour printed solid on its own film, "#RRGGBB" with
+    /// optional ":tolerance" (ΔE, default 10), ":#RRGGBB" ink and ":kuas" (only in the
+    /// "Lindungi teks" mask); repeat for more
+    #[arg(long)]
+    spot: Vec<String>,
     /// with --sablon: angle of the white films (underbase, highlight) on their own
     /// screen, e.g. 7.5 with colours at 22.5 (default: the colour angle)
     #[arg(long, allow_hyphen_values = true)]
@@ -484,6 +489,7 @@ fn main() -> Result<()> {
             max_dot: a.titik_maks / 100.0,
             palette: read_palette(&a.palet)?,
             palette_extra: read_palette(&a.palet_tambahan)?,
+            spots: a.spot.iter().map(|v| parse_spot(v)).collect::<anyhow::Result<_>>()?,
             strong_inks: a.tinta_kuat,
             white_angle: a.sudut_putih,
             // --bentuk for the films too when given (default: the elliptical sim-process dot)
@@ -513,6 +519,9 @@ fn main() -> Result<()> {
             println!("dropped: {}", dropped.join(" "));
         }
         println!("{}x{} px; {} films; delta E {:.2}; {:.2}s", r.w, r.h, r.films.len(), r.delta_e, t0.elapsed().as_secs_f64());
+        if !r.flat_colors.is_empty() {
+            println!("flat colours (spot suggestions): {}", r.flat_colors.iter().map(|c| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])).collect::<Vec<_>>().join(" "));
+        }
         return Ok(());
     }
     let (w, h, checks, bg) = if a.penuh {
@@ -558,4 +567,26 @@ fn read_palette(f: &Option<PathBuf>) -> anyhow::Result<Vec<[u8; 3]>> {
             Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
         })
         .collect())
+}
+
+fn hex3(h: &str) -> Option<[u8; 3]> {
+    let v = u32::from_str_radix(h.strip_prefix('#').unwrap_or(h).get(..6)?, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+/// --spot "#RRGGBB[:tol][:#RRGGBB ink][:kuas]"
+fn parse_spot(v: &str) -> anyhow::Result<studiozea_engine::sablon::SpotLayer> {
+    let mut it = v.split(':');
+    let rgb = hex3(it.next().unwrap_or("")).ok_or_else(|| anyhow::anyhow!("--spot {v}: colour #RRGGBB expected"))?;
+    let mut sl = studiozea_engine::sablon::SpotLayer { rgb, ink: None, tol: 10.0, area: false };
+    for part in it {
+        if part == "kuas" {
+            sl.area = true;
+        } else if let Some(c) = part.starts_with('#').then(|| hex3(part)).flatten() {
+            sl.ink = Some(c);
+        } else {
+            sl.tol = part.parse().map_err(|_| anyhow::anyhow!("--spot {v}: unknown part {part}"))?;
+        }
+    }
+    Ok(sl)
 }
