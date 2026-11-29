@@ -1554,11 +1554,23 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
     };
     let is_spot = |i: usize| src[i].is_none();
     let is_hl = |i: usize| base.is_some() && i + 1 == ni && used[i].rgb == [255, 255, 255] && !is_spot(i);
-    // expand: the colour films a little wider (trapping); never the highlight white
-    if sep.expand_px > 0 {
-        let d = 2 * sep.expand_px + 1;
-        cov[1..].par_iter_mut().enumerate().filter(|(i, _)| !is_hl(*i)).for_each(|(_, c)| *c = max_filter(c, w, h, d));
-    }
+    // expand: the colour films a little wider (trapping); never the highlight white,
+    // never halftone films (wider dots would only darken the print). Spot films always
+    // spread at least 1 px over the screened colours around them (no gap at the edge)
+    cov[1..].par_iter_mut().enumerate().filter(|(i, _)| !is_hl(*i)).for_each(|(i, c)| {
+        let px = if is_spot(i) { sep.expand_px.max(1) } else if sep.method == Method::Simulasi { 0 } else { sep.expand_px };
+        if px > 0 {
+            *c = max_filter(c, w, h, 2 * px + 1);
+            if is_spot(i) {
+                // a spot spreads over the colours around it (trap), not onto bare shirt
+                c.iter_mut().zip(&alpha).for_each(|(v, &a)| {
+                    if a < 0.5 {
+                        *v = 0;
+                    }
+                });
+            }
+        }
+    });
     // underbase choke: never wider than the inks on it
     let r = ((sep.choke_mm / 25.4 * dpi).round() as usize).min(64);
     if base.is_some() && r > 0 {
@@ -1681,13 +1693,19 @@ fn gray_inks(shirt: [f32; 3], n: usize) -> Vec<Ink> {
 }
 
 /// spot layers: per pixel the closest spot colour within its tolerance (j + 1), 0 =
-/// none; specks under 3 px (a colour that happens to occur in a photo) are left out
+/// none. A spot is a flat area with a sharp edge (lettering, a logo, a block): every
+/// connected area of a spot colour is kept only when most of its border is a clear step
+/// to another colour (or to nothing); a photo that drifts through the same colour has
+/// soft borders and stays screened. With `area` (brush / text mask) every matching pixel
+/// inside the mask counts. Specks under 3 px are left out.
 fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
     if spots.is_empty() {
         return None;
     }
     let (w, h) = (p.w, p.h);
+    let spots = &spots[..spots.len().min(250)];
     let labs: Vec<[f32; 3]> = spots.iter().map(|s| oklab(s.rgb.map(|v| lin(v as f32 / 255.0)))).collect();
+    let lab_at = |q: usize| oklab([p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]].map(lin));
     let mask = p.solid.as_deref();
     let mut m: Vec<u8> = (0..w * h)
         .into_par_iter()
@@ -1695,9 +1713,9 @@ fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
             if p.alpha[q] < 0.5 {
                 return 0;
             }
-            let c = oklab([p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]].map(lin));
+            let c = lab_at(q);
             let mut best = (f32::MAX, 0u8);
-            for (j, sl) in spots.iter().enumerate().take(250) {
+            for (j, sl) in spots.iter().enumerate() {
                 if sl.area && !mask.is_some_and(|m| m[q] >= 0.5) {
                     continue;
                 }
@@ -1709,11 +1727,40 @@ fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
             best.1
         })
         .collect();
-    for j in 1..=spots.len().min(250) as u8 {
-        let b: Vec<u8> = m.par_iter().map(|&v| if v == j { 255 } else { 0 }).collect();
-        let open = max_filter(&min_filter(&b, w, h, 3), w, h, 3);
-        m.par_iter_mut().zip(open.par_iter()).for_each(|(v, &o)| {
-            if *v == j && o == 0 {
+    for (j, sl) in spots.iter().enumerate() {
+        let id = j as u8 + 1;
+        let inside: Vec<bool> = m.par_iter().map(|&v| v == id).collect();
+        let (lab, sizes) = label(&inside, w, h);
+        // per area: border pixels and how many of them are a sharp step (within 2..4 px
+        // further out: transparent, or clearly another colour; a light halo around
+        // lettering does not hide the step)
+        let step = (1.5 * sl.tol).max(15.0);
+        let mut border = vec![(0u32, 0u32); sizes.len()];
+        for y in 0..h {
+            for x in 0..w {
+                let q = y * w + x;
+                let l = lab[q] as usize;
+                if l == 0 {
+                    continue;
+                }
+                for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 || lab[ny as usize * w + nx as usize] as usize == l {
+                        continue;
+                    }
+                    let sharp = (2..=4).any(|k| {
+                        let (ox, oy) = ((x as i64 + k * dx).clamp(0, w as i64 - 1) as usize, (y as i64 + k * dy).clamp(0, h as i64 - 1) as usize);
+                        let o = oy * w + ox;
+                        p.alpha[o] < 0.5 || dist2(lab_at(o), labs[j]).sqrt() * 100.0 >= step
+                    });
+                    border[l].0 += 1;
+                    border[l].1 += sharp as u32;
+                }
+            }
+        }
+        let keep: Vec<bool> = (0..sizes.len()).map(|l| l > 0 && sizes[l] >= 3 && (sl.area || border[l].1 * 2 >= border[l].0)).collect();
+        m.par_iter_mut().zip(lab.par_iter()).for_each(|(v, &l)| {
+            if *v == id && !keep[l as usize] {
                 *v = 0;
             }
         });

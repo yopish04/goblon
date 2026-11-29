@@ -663,3 +663,55 @@ fn cmyk_and_grayscale_modes() {
     assert!(g.films.iter().all(|f| f.ink.rgb[0] == f.ink.rgb[1] || f.ink.rgb.iter().all(|&v| v < 40)));
     assert!(g.delta_e < 4.0, "lightness dE {}", g.delta_e);
 }
+
+/// spot precision: a 1 px line and a 3 px dot of the spot colour become spot, a smooth
+/// photo-like gradient that passes through the same colour stays screened
+#[test]
+fn spot_layer_takes_thin_lettering_not_photo_gradients() {
+    use studiozea_engine::sablon::SpotLayer;
+    let (w, h) = (300, 200);
+    let mut rgb = vec![0f32; w * h * 3];
+    let mut alpha = vec![0f32; w * h];
+    let red = [0.88f32, 0.23, 0.18];
+    for y in 0..h {
+        for x in 0..w {
+            let q = y * w + x;
+            if y >= 100 {
+                // a gradient from orange through the spot red to purple (soft, no edge)
+                let t = x as f32 / (w - 1) as f32;
+                let c = [0.95 - 0.2 * t, 0.55 - 0.55 * t, 0.1 + 0.6 * t];
+                let k = (-(t - 0.5) * (t - 0.5) / 0.02).exp();
+                for ch in 0..3 {
+                    rgb[q * 3 + ch] = c[ch] * (1.0 - k) + red[ch] * k;
+                }
+                alpha[q] = 1.0;
+            }
+        }
+    }
+    // a 1 px line, a 3 x 3 dot and a block of the spot red on the transparent part
+    let mut put = |x: usize, y: usize| {
+        let q = y * w + x;
+        rgb[q * 3..q * 3 + 3].copy_from_slice(&red);
+        alpha[q] = 1.0;
+    };
+    (20..200).for_each(|x| put(x, 20));
+    for y in 40..43 {
+        for x in 40..43 {
+            put(x, y);
+        }
+    }
+    for y in 50..90 {
+        for x in 150..250 {
+            put(x, y);
+        }
+    }
+    let p = Prepared { w, h, pre_w: w, src_box: [0, 0, w, h], rgb, alpha, bg: None, bg_used: None, solid: None };
+    let sep = SepSettings { spots: vec![SpotLayer { rgb: [224, 59, 46], ink: None, tol: 10.0, area: false }], lpi: 35.0, angle: 22.5, ..Default::default() };
+    let r = separate(&p, &settings(Shirt::Hitam), &sep);
+    let spot = r.films.iter().find(|f| f.role == Role::Spot).expect("a spot film");
+    assert!((20..200).all(|x| spot.bits.get(20 * w + x)), "1 px line");
+    assert!(spot.bits.get(41 * w + 41), "3 px dot");
+    assert!((55..85).all(|y| (155..245).all(|x| spot.bits.get(y * w + x))), "block");
+    let in_photo = (105..200).flat_map(|y| (0..w).map(move |x| y * w + x)).filter(|&q| spot.bits.get(q)).count();
+    assert_eq!(in_photo, 0, "the gradient stays screened");
+}
