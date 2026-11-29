@@ -1473,16 +1473,22 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
     let one_white = gray && inks.len() == 1 && inks[0].rgb == [255, 255, 255];
     let base = (!one_white && sep.underbase.unwrap_or_else(|| needs_underbase(shirt))).then_some(sep.base_opacity);
     // design opacity, with the texture fade
-    let alpha: Vec<f32> = match crate::distress::fade(s, w, h, 0, 0) {
+    let mut alpha: Vec<f32> = match crate::distress::fade(s, w, h, 0, 0) {
         Some(f) => p.alpha.iter().zip(&f).map(|(a, b)| a * b).collect(),
         None => p.alpha.clone(),
     };
-    // the inks' films leave the spot areas out
-    let alpha_ink: Vec<f32> = match &spot_px {
-        Some(sp) => alpha.par_iter().zip(sp.par_iter()).map(|(&a, &v)| if v > 0 { 0.0 } else { a }).collect(),
+    // the inks' films leave the spot areas out: their opacity is set aside (only the
+    // spot pixels' values, not a second copy of the whole plane) and put back below
+    let spot_alpha: Vec<f32> = match &spot_px {
+        Some(sp) => sp
+            .iter()
+            .zip(alpha.iter_mut())
+            .filter(|(v, _)| **v > 0)
+            .map(|(_, a)| std::mem::replace(a, 0.0))
+            .collect(),
         None => Vec::new(),
     };
-    let alpha_ink: &[f32] = if spot_px.is_some() { &alpha_ink } else { &alpha };
+    let alpha_ink: &[f32] = &alpha;
     let solid = p.solid.as_ref().filter(|_| s.protect_text);
     let k = mindot_px(dpi).max(1);
     // coverage per film (underbase first, then the inks used), 0..1 as u8; inks that
@@ -1524,6 +1530,10 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
         // ink just darkens that spot a little, while a hole in an ink over the base shows
         // a white speck (a red logo with texture would get white dots)
         cap_gradients(&mut cov, p, alpha_ink, flat.as_deref(), w, h, dpi, sep, |f| (f == 0 || is_hl(f - 1)).then_some(sep.max_dot));
+    }
+    if let Some(sp) = &spot_px {
+        let mut back = spot_alpha.into_iter();
+        sp.iter().zip(alpha.iter_mut()).filter(|(v, _)| **v > 0).for_each(|(_, a)| *a = back.next().unwrap_or(1.0));
     }
     // spot layers: their own solid films after the colour inks (before the highlight
     // white), the base solid under them
@@ -1740,41 +1750,85 @@ fn spot_map(p: &Prepared, spots: &[SpotLayer]) -> Option<Vec<u8>> {
         .collect();
     for (j, sl) in spots.iter().enumerate() {
         let id = j as u8 + 1;
-        let inside: Vec<bool> = m.par_iter().map(|&v| v == id).collect();
-        let (lab, sizes) = label(&inside, w, h);
+        // only the box around this spot's pixels is labelled (a logo is usually a small
+        // part of the print: far less memory and time than the whole image)
+        let (x0, y0, x1, y1) = m
+            .par_chunks(w)
+            .enumerate()
+            .filter_map(|(y, row)| {
+                let a = row.iter().position(|&v| v == id)?;
+                let b = row.iter().rposition(|&v| v == id)?;
+                Some((a, y, b + 1, y + 1))
+            })
+            .reduce_with(|p, q| (p.0.min(q.0), p.1.min(q.1), p.2.max(q.2), p.3.max(q.3)))
+            .unwrap_or((0, 0, 0, 0));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        let inside: Vec<bool> = (0..bw * bh).into_par_iter().map(|i| m[(y0 + i / bw) * w + x0 + i % bw] == id).collect();
+        let (lab, sizes) = label(&inside, bw, bh);
+        drop(inside);
         // per area: border pixels and how many of them are a sharp step (within 2..4 px
         // further out: transparent, or clearly another colour; a light halo around
         // lettering does not hide the step)
-        let step = (1.5 * sl.tol).max(15.0);
-        let mut border = vec![(0u32, 0u32); sizes.len()];
-        for y in 0..h {
-            for x in 0..w {
-                let q = y * w + x;
-                let l = lab[q] as usize;
-                if l == 0 {
-                    continue;
-                }
-                for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
-                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 || lab[ny as usize * w + nx as usize] as usize == l {
-                        continue;
-                    }
-                    let sharp = (2..=4).any(|k| {
-                        let (ox, oy) = ((x as i64 + k * dx).clamp(0, w as i64 - 1) as usize, (y as i64 + k * dy).clamp(0, h as i64 - 1) as usize);
-                        let o = oy * w + ox;
-                        p.alpha[o] < 0.5 || near(lab_at(o), j) >= step
-                    });
-                    border[l].0 += 1;
-                    border[l].1 += sharp as u32;
+        let border: Vec<(u32, u32)> = if sl.area || sl.range {
+            Vec::new()
+        } else {
+            let step = (1.5 * sl.tol).max(15.0);
+            (0..bh)
+                .into_par_iter()
+                .fold(
+                    || vec![(0u32, 0u32); sizes.len()],
+                    |mut acc, by| {
+                        for bx in 0..bw {
+                            let l = lab[by * bw + bx] as usize;
+                            if l == 0 {
+                                continue;
+                            }
+                            let (x, y) = ((x0 + bx) as i64, (y0 + by) as i64);
+                            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                                let (nx, ny) = (bx as i64 + dx, by as i64 + dy);
+                                // a neighbour in the same area is no border (outside the
+                                // box is never this spot)
+                                if nx >= 0 && ny >= 0 && nx < bw as i64 && ny < bh as i64 && lab[ny as usize * bw + nx as usize] as usize == l {
+                                    continue;
+                                }
+                                if x + dx < 0 || y + dy < 0 || x + dx >= w as i64 || y + dy >= h as i64 {
+                                    continue;
+                                }
+                                let sharp = (2..=4).any(|k| {
+                                    let (ox, oy) = ((x + k * dx).clamp(0, w as i64 - 1) as usize, (y + k * dy).clamp(0, h as i64 - 1) as usize);
+                                    let o = oy * w + ox;
+                                    p.alpha[o] < 0.5 || near(lab_at(o), j) >= step
+                                });
+                                acc[l].0 += 1;
+                                acc[l].1 += sharp as u32;
+                            }
+                        }
+                        acc
+                    },
+                )
+                .reduce(
+                    || vec![(0u32, 0u32); sizes.len()],
+                    |mut a, b| {
+                        a.iter_mut().zip(b).for_each(|(x, y)| {
+                            x.0 += y.0;
+                            x.1 += y.1;
+                        });
+                        a
+                    },
+                )
+        };
+        let keep: Vec<bool> = (0..sizes.len()).map(|l| l > 0 && sizes[l] >= 3 && (sl.area || sl.range || border[l].1 * 2 >= border[l].0)).collect();
+        for by in 0..bh {
+            let row = &mut m[(y0 + by) * w + x0..(y0 + by) * w + x1];
+            for (bx, v) in row.iter_mut().enumerate() {
+                if *v == id && !keep[lab[by * bw + bx] as usize] {
+                    *v = 0;
                 }
             }
         }
-        let keep: Vec<bool> = (0..sizes.len()).map(|l| l > 0 && sizes[l] >= 3 && (sl.area || sl.range || border[l].1 * 2 >= border[l].0)).collect();
-        m.par_iter_mut().zip(lab.par_iter()).for_each(|(v, &l)| {
-            if *v == id && !keep[l as usize] {
-                *v = 0;
-            }
-        });
     }
     // the spot brush: added pixels in their layer, removed ones in none
     if let Some(e) = p.spot_edit.as_deref() {
@@ -1837,7 +1891,7 @@ pub fn flat_colors(p: &Prepared, shirt: [f32; 3]) -> Vec<[u8; 3]> {
     }
     let sh = oklab(shirt.map(lin));
     let mut v: Vec<([f32; 3], u32)> = bins.into_values().filter(|b| b.1 as f64 >= opaque as f64 * 0.003).map(|(s, n)| (s.map(|x| (x / n as f64) as f32), n)).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|b| std::cmp::Reverse(b.1));
     let mut out: Vec<[f32; 3]> = Vec::new();
     for (c, _) in v {
         let l = oklab(c.map(lin));
@@ -2323,7 +2377,7 @@ fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h
 /// label (film number and ink) at the top left
 pub fn save_film(film: &Film, dpi: f64, margin_mm: f64, label_text: &str, path: &std::path::Path) -> anyhow::Result<()> {
     let (w, h) = (film.bits.w, film.bits.h);
-    let pad = ((margin_mm / 25.4 * dpi).round() as usize).max(0);
+    let pad = (margin_mm.max(0.0) / 25.4 * dpi).round() as usize;
     let (fw, fh) = (w + 2 * pad, h + 2 * pad);
     // marks: a cross in a circle, 8 mm across, line 0.25 mm, centred in the margin
     let rr = ((4.0 / 25.4 * dpi) as usize).max(4);
