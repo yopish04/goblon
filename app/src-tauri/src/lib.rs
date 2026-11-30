@@ -370,6 +370,7 @@ fn prep_key(src_id: u32, job: &Job) -> String {
         &job.remove_bg,
         job.bg_tolerance,
         job.bg_pockets,
+        job.bg_smart,
         &job.crop,
         job.auto_trim,
         shirt,

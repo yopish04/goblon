@@ -47,6 +47,10 @@ pub struct Job {
     pub bg_tolerance: Option<f32>,
     /// also remove enclosed areas of exactly the background colour. None = automatic
     pub bg_pockets: Option<bool>,
+    /// "Latar pintar": uneven backgrounds (lighting gradients, shadows, paper texture,
+    /// JPEG noise, two colours) with a local background map (`bg::remove_bg_smart`).
+    /// Off = the classic one-colour removal (older projects keep their result)
+    pub bg_smart: bool,
     /// print width in cm; height follows the aspect ratio. None = keep pixels
     pub width_cm: Option<f64>,
     pub settings: Settings,
@@ -71,6 +75,7 @@ impl Default for Job {
             mirror: false,
             bg_tolerance: None,
             bg_pockets: None,
+            bg_smart: false,
             width_cm: None,
             settings: Settings::default(),
         }
@@ -160,7 +165,13 @@ pub fn print_size(p: &Prepared, job: &Job) -> (usize, usize) {
 /// (white paper, navy, maroon...) is removed; white shirt: likewise for non-white;
 /// coloured shirt: any flat background. Transparent images are used as they are.
 pub fn auto_removes_bg(src: &io::Loaded, shirt: Shirt) -> bool {
-    if !src.alpha.iter().all(|&a| a >= 1.0) || !bg::has_flat_border(&src.rgb, src.w, src.h) {
+    auto_removes_bg_with(src, shirt, false)
+}
+
+/// `auto_removes_bg`; `smart`: an uneven but smooth border (a photo of a print on
+/// paper, a lighting gradient) counts as a background too
+pub fn auto_removes_bg_with(src: &io::Loaded, shirt: Shirt, smart: bool) -> bool {
+    if !src.alpha.iter().all(|&a| a >= 1.0) || !(bg::has_flat_border(&src.rgb, src.w, src.h) || (smart && bg::has_smooth_border(&src.rgb, src.w, src.h))) {
         return false;
     }
     let b = bg::border_colour(&src.rgb, src.w, src.h);
@@ -191,14 +202,14 @@ pub fn prepare_source_text(src: &io::Loaded, job: &Job, text: Option<&text::Text
         solid: None,
         spot_edit: None,
     };
-    let auto_bg = job.remove_bg == BgMode::Otomatis && auto_removes_bg(src, job.settings.shirt);
+    let auto_bg = job.remove_bg == BgMode::Otomatis && auto_removes_bg_with(src, job.settings.shirt, job.bg_smart);
     if job.remove_bg == BgMode::Warna || auto_bg {
         let auto = bg::BgParams::auto_for(bg::border_colour(&p.rgb, p.w, p.h));
         let prm = bg::BgParams {
             tolerance: job.bg_tolerance.unwrap_or(auto.tolerance),
             pockets: job.bg_pockets.unwrap_or(auto.pockets),
         };
-        let r = bg::remove_bg_with(&p.rgb, p.w, p.h, prm);
+        let r = if job.bg_smart { bg::remove_bg_smart(&p.rgb, p.w, p.h, job.bg_tolerance, prm.pockets) } else { bg::remove_bg_with(&p.rgb, p.w, p.h, prm) };
         p = Prepared {
             w: p.w,
             h: p.h,

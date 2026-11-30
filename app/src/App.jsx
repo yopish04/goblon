@@ -470,7 +470,8 @@ export default function App() {
       const orig = from ? { path: from, k: proj.ai.k, result: image } : null
       if (image && !(await openPath(image, { autoShirt: false, ai: orig }))) return // the message is already shown
       freshHistory()
-      setS({ ...mergeSettings(DEFAULTS, proj.settings, PROJECT_KEYS), _src: image ? { path: image, ai: orig } : sRef.current._src })
+      // a project saved before "Latar pintar" keeps the classic background removal (same result)
+      setS({ ...mergeSettings({ ...DEFAULTS, bgSmart: !!(proj.settings && 'bgSmart' in proj.settings && proj.settings.bgSmart) }, proj.settings, PROJECT_KEYS), _src: image ? { path: image, ai: orig } : sRef.current._src })
       if (!image) {
         const msg = L(`Gambar proyek tidak ditemukan: ${proj.image}. Pengaturan sudah dimuat; buka gambarnya lewat "Buka gambar…".`, `Project image not found: ${proj.image}. The settings are loaded; open the image with "Open image…".`)
         setErr(msg)
@@ -1312,6 +1313,11 @@ export default function App() {
       <Row label={L('Hapus latar', 'Remove BG')} hint={bgHint}>
         <Seg value={s.bg} onChange={(v) => set({ bg: v })} options={[['otomatis', L('Otomatis', 'Auto')], ['warna', L('Paksa', 'Force')], ['tidak', L('Tidak', 'Off')]]} />
       </Row>
+      {s.bg !== 'tidak' && (
+        <Row label={L('Latar pintar', 'Smart BG')} hint={L('Untuk latar yang tidak rata: gradasi, bayangan, vignette, foto desain di kertas, tekstur kertas / kain, noise JPEG, dua warna. Warna latar dipetakan per area, jadi latar yang berubah pelan ikut terhapus, sementara gradasi lembut di desain (glow, bayangan bola) tetap utuh. Matikan untuk cara lama (satu warna latar).', 'For uneven backgrounds: gradients, shadows, vignettes, a photo of a print on paper, paper / fabric texture, JPEG noise, two colours. The background colour is mapped per area, so a slowly changing background is removed while soft gradients of the design (a glow, a shaded sphere) stay. Off = the classic way (one background colour).')}>
+          <input type="checkbox" checked={!!s.bgSmart} onChange={(e) => set({ bgSmart: e.target.checked })} />
+        </Row>
+      )}
       {(s.bg === 'warna' || (s.bg === 'otomatis' && res?.bg_used)) && (
         <>
           <Row label={L('Toleransi', 'Tolerance')} hint={L('Kecilkan kalau warna terang di dalam desain ikut hilang.', 'Lower it if light colours inside the design disappear too.')}>

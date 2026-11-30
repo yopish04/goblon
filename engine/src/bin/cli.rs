@@ -74,6 +74,10 @@ struct Args {
     /// otomatis | warna | tidak
     #[arg(long = "hapus-bg", default_value = "otomatis")]
     hapus_bg: String,
+    /// smart background removal for uneven backgrounds (gradients, shadows, paper,
+    /// JPEG noise, two colours)
+    #[arg(long)]
+    latar_pintar: bool,
     /// off | garis | gcr
     #[arg(long, default_value = "off")]
     k: String,
@@ -385,6 +389,7 @@ fn main() -> Result<()> {
         crop: a.crop.as_ref().map(|c| [c[0], c[1], c[2], c[3]]),
         auto_trim: a.trim,
         bg_tolerance: a.toleransi,
+        bg_smart: a.latar_pintar,
         bg_pockets: if a.tanpa_kantong { Some(false) } else { None },
         width_cm: a.lebar_cm,
         settings,

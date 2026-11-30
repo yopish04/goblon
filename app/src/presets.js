@@ -84,6 +84,7 @@ export const DEFAULTS = {
   bg: 'otomatis', // otomatis | warna | tidak
   bgTolerance: null, // null = automatic
   bgPockets: null,
+  bgSmart: true, // "Latar pintar": uneven backgrounds (gradients, shadows, paper, JPEG); off = classic one colour
   knockout: 0,
   autoTrim: true,
   crop: null, // [x0, y0, x1, y1] in source px
@@ -204,6 +205,7 @@ export function toJob(s) {
     remove_bg: s.bg,
     bg_tolerance: s.bgTolerance == null ? null : Number(s.bgTolerance),
     bg_pockets: s.bgPockets == null ? null : !!s.bgPockets,
+    bg_smart: !!s.bgSmart,
     crop: s.crop,
     erase: s.erase || [],
     rotate: [0, 90, 180, 270].includes(s.rotate) ? s.rotate : 0,
