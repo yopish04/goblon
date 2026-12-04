@@ -33,7 +33,7 @@ export const STD = { id: STD_ID, name: 'Pantone sablon standar', en: 'Standard P
 export function inkKind(ink) {
   const t = `${ink.n || ''} ${ink.c || ''} ${ink.p || ''} ${ink.s || ''}`
   if (/metal|mirror|glitter|shimmer|\b8[7-8]\d\s*C\b/i.test(t)) return 'metalik'
-  if (/neon|fluo|\bflo\b|stabilo|electric|glow|\b80[1-7]\s*C\b/i.test(t)) return 'neon'
+  if (/neon|fluo|\bflo\b|\bfl\b|stabilo|electric|glow|\b80[1-7]\s*C\b/i.test(t)) return 'neon'
   return null
 }
 
