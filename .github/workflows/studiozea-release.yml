@@ -1,10 +1,11 @@
 name: StudioZea build & release
 
-# The StudioZea code lives in this public repo, so GitHub Actions minutes are free
-# (no monthly limit, Windows included).
+# GitHub Actions minutes: unlimited while this repo is public; a private repo has a
+# monthly allowance (Windows minutes count 2x), so the Windows engine tests run only for
+# a release.
 #
-# Every push / pull request / "Run workflow": engine tests (Linux + Windows) and a Windows
-# test build (installers as an artifact of the run).
+# Every push / pull request / "Run workflow": engine tests (Linux; Windows too for a
+# release) and a Windows test build (installers as an artifact of the run).
 # Release = on the default branch, the version in app/src-tauri/tauri.conf.json is not yet
 # a tag in the public yopish04/studiozea-update (checked on push and daily). A release
 # needs the secrets below; without them only the test build is made.
@@ -73,10 +74,13 @@ jobs:
     name: Engine tests (${{ matrix.os }})
     needs: release-check
     if: github.event_name != 'schedule' || needs.release-check.outputs.release == 'true'
+    # Linux always; the slow Windows engine tests (~35 min, counted 2x on a private repo)
+    # only for a release. The Windows installer build below still compiles everything
+    # and runs the CLI and app smoke tests on Windows for every build
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(needs.release-check.outputs.release == 'true' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
