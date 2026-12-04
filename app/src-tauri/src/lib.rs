@@ -1519,51 +1519,70 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
     };
     let t0 = Instant::now();
     let src2 = src.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || -> Result<Option<(SepJob, Vec<FilmInfo>, Vec<sablon::Ink>, usize, f32, Vec<[u8; 3]>, Arc<Prepared>)>, String> {
+    let r = tauri::async_runtime::spawn_blocking(move || -> Result<Option<(SepBuilt, Arc<Prepared>)>, String> {
         let Some((prep, source_overview)) = prepared_for(&src2, &job, gen) else { return Ok(None) };
-        let (w, h) = studiozea_engine::print_size(&prep, &job);
-        let dpi = job.settings.dpi;
-        if w * h > MAX_SEP_PX {
-            return Err(tr!(
-                "Ukuran cetak terlalu besar untuk separasi: {:.0}×{:.0} cm. Kecilkan lebar atau DPI.",
-                "Print too large to separate: {:.0}×{:.0} cm. Lower the width or DPI.",
-                w as f64 / dpi * 2.54,
-                h as f64 / dpi * 2.54
-            ));
-        }
-        let _one = SEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if GEN.load(Ordering::Acquire) != gen {
-            return Ok(None);
-        }
-        let plan = Plan::from_arc(prep.clone(), w, h, job.settings.clone());
-        let (rgb, alpha) = plan.prepared(0, 0, w, h);
-        let full = Prepared { w, h, pre_w: prep.pre_w, src_box: prep.src_box, rgb, alpha, bg: prep.bg, bg_used: prep.bg_used, solid: plan.solid(0, 0, w, h), spot_edit: plan.spot_edit(0, 0, w, h) };
-        let r = sablon::separate(&full, &plan.settings, &sep);
-        drop(full);
-        let preview = io::Rgba8 { w, h, px: r.preview, has_alpha: true };
-        let f = w.max(h).div_ceil(OVERVIEW_MAX).max(1);
-        let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
-        let preview_overview = (box_rgba8(&preview, 0, 0, ow, oh, f), ow, oh);
-        let infos = r
-            .films
-            .iter()
-            .map(|fm| FilmInfo { role: fm.role, rgb: fm.ink.rgb, opacity: fm.ink.opacity, coverage: fm.bits.coverage(), src: fm.src, angle: fm.angle, inverted: fm.inverted })
-            .collect();
-        let shirt = sablon::shirt_rgb(&job.settings.shirt);
-        let job = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt };
-        Ok(Some((job, infos, r.inks, r.base_after, r.delta_e, r.flat_colors, prep)))
+        Ok(sep_build(&prep, source_overview, &job, &sep, gen)?.map(|b| (b, prep)))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let Some((sj, films, inks, base_after, delta_e, flat_colors, prep)) = r else {
+    let Some((built, prep)) = r else {
         return Err(tr!("Dibatalkan (pengaturan berubah)", "Cancelled (settings changed)"));
     };
-    let (w, h, dpi) = (sj.plan.w, sj.plan.h, sj.dpi);
+    let words = src.text.get().and_then(|t| t.as_ref()).map(|t| t.words);
     {
-        let mut st = state.lock().unwrap();
+        let st = state.lock().unwrap();
         if !st.src.as_ref().is_some_and(|x| Arc::ptr_eq(x, &src)) {
             return Err(tr!("Gambar sudah diganti", "The image was replaced"));
         }
+    }
+    sep_keep(built, &prep, t0, words, &state)
+}
+
+/// a separation done: the job, film infos, inks, base_after, delta E, flat colours
+type SepBuilt = (SepJob, Vec<FilmInfo>, Vec<sablon::Ink>, usize, f32, Vec<[u8; 3]>);
+
+/// separate a prepared design at print size (`job.width_cm`); None when a newer request
+/// (`gen`) is waiting
+fn sep_build(prep: &Arc<Prepared>, source_overview: Arc<(Vec<u8>, usize, usize)>, job: &Job, sep: &sablon::SepSettings, gen: u32) -> Result<Option<SepBuilt>, String> {
+    let (w, h) = studiozea_engine::print_size(prep, job);
+    let dpi = job.settings.dpi;
+    if w * h > MAX_SEP_PX {
+        return Err(tr!(
+            "Ukuran cetak terlalu besar untuk separasi: {:.0}×{:.0} cm. Kecilkan lebar atau DPI.",
+            "Print too large to separate: {:.0}×{:.0} cm. Lower the width or DPI.",
+            w as f64 / dpi * 2.54,
+            h as f64 / dpi * 2.54
+        ));
+    }
+    let _one = SEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if GEN.load(Ordering::Acquire) != gen {
+        return Ok(None);
+    }
+    let plan = Plan::from_arc(prep.clone(), w, h, job.settings.clone());
+    let (rgb, alpha) = plan.prepared(0, 0, w, h);
+    let full = Prepared { w, h, pre_w: prep.pre_w, src_box: prep.src_box, rgb, alpha, bg: prep.bg, bg_used: prep.bg_used, solid: plan.solid(0, 0, w, h), spot_edit: plan.spot_edit(0, 0, w, h) };
+    let r = sablon::separate(&full, &plan.settings, sep);
+    drop(full);
+    let preview = io::Rgba8 { w, h, px: r.preview, has_alpha: true };
+    let f = w.max(h).div_ceil(OVERVIEW_MAX).max(1);
+    let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
+    let preview_overview = (box_rgba8(&preview, 0, 0, ow, oh, f), ow, oh);
+    let infos = r
+        .films
+        .iter()
+        .map(|fm| FilmInfo { role: fm.role, rgb: fm.ink.rgb, opacity: fm.ink.opacity, coverage: fm.bits.coverage(), src: fm.src, angle: fm.angle, inverted: fm.inverted })
+        .collect();
+    let shirt = sablon::shirt_rgb(&job.settings.shirt);
+    let sj = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt };
+    Ok(Some((sj, infos, r.inks, r.base_after, r.delta_e, r.flat_colors)))
+}
+
+/// make a separation the current one (tiles, export) unless a newer one is there
+fn sep_keep(built: SepBuilt, prep: &Prepared, t0: Instant, text_words: Option<usize>, state: &State<'_>) -> Result<SepResult, String> {
+    let (sj, films, inks, base_after, delta_e, flat_colors) = built;
+    let (gen, w, h, dpi) = (sj.gen, sj.plan.w, sj.plan.h, sj.dpi);
+    {
+        let mut st = state.lock().unwrap();
         if st.sep.as_ref().is_some_and(|j| j.gen > gen) {
             return Err(tr!("Dibatalkan (pengaturan berubah)", "Cancelled (settings changed)"));
         }
@@ -1587,8 +1606,70 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
         bg_used: prep.bg_used,
         src_box: prep.src_box,
         effective_dpi: Some(prep.w as f64 / (width_cm / 2.54)),
-        text_words: src.text.get().and_then(|t| t.as_ref()).map(|t| t.words),
+        text_words,
     })
+}
+
+/// sablon batch: separate the image file `path` with the same settings (any-image job:
+/// no crop / eraser / rotation, automatic background, text found anew), at the print
+/// width or as large as fits `fit_cm`. It becomes the current separation, so sep_export
+/// (with this `gen`) writes it; the open image stays as it is
+#[tauri::command]
+async fn sep_batch_one(path: String, job: Job, sep: sablon::SepSettings, fit_cm: Option<[f64; 2]>, state: State<'_>) -> Result<SepResult, String> {
+    let mut job = any_image_job(job)?;
+    sep.check().map_err(eng)?;
+    match fit_cm {
+        Some([bw, bh]) if !(bw.is_finite() && bh.is_finite() && (0.5..=300.0).contains(&bw) && (0.5..=300.0).contains(&bh)) => {
+            return Err(tr!("Kotak harus antara 0,5 dan 300 cm", "Box must be 0.5–300 cm"))
+        }
+        None if job.width_cm.is_none() => return Err(tr!("Isi lebar cetak dulu", "Enter a print width first")),
+        _ => {}
+    }
+    let gen = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(j) = state.lock().unwrap().job.take() {
+        j.cancel.store(true, Ordering::Release);
+    }
+    let t0 = Instant::now();
+    let r = tauri::async_runtime::spawn_blocking(move || -> Result<Option<(SepBuilt, Arc<Prepared>, Option<usize>)>, String> {
+        let img = io::load_rgba8(std::path::Path::new(&path)).map_err(|e| tr!("file rusak atau bukan gambar ({e:#})", "damaged file or not an image ({e:#})"))?;
+        if img.w * img.h > MAX_SOURCE_PX {
+            return Err(tr!("gambar terlalu besar ({:.0} Mpx, maksimal {})", "image too large ({:.0} MP, max. {})", (img.w * img.h) as f64 / 1e6, MAX_SOURCE_PX / 1_000_000));
+        }
+        let text = if job.settings.protect_text { studiozea_engine::text::detect(&img).ok() } else { None };
+        let words = text.as_ref().map(|t| t.words);
+        let prep = {
+            let _one = PREP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let src = img.to_loaded();
+            drop(img);
+            studiozea_engine::prepare_source_text(&src, &job, text.as_ref())
+        };
+        job.width_cm = Some(match (fit_cm, job.width_cm) {
+            (Some([bw, bh]), _) => bw.min(bh * prep.w as f64 / prep.h as f64),
+            (None, cm) => cm.unwrap_or(0.0),
+        });
+        let source_overview = Arc::new(tone_overview(&prep.rgb, &prep.alpha, prep.w, prep.h, OVERVIEW_MAX));
+        let prep = Arc::new(prep);
+        Ok(sep_build(&prep, source_overview, &job, &sep, gen)?.map(|b| (b, prep, words)))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let Some((built, prep, words)) = r else {
+        return Err(tr!("Dibatalkan (pengaturan berubah)", "Cancelled (settings changed)"));
+    };
+    sep_keep(built, &prep, t0, words, &state)
+}
+
+/// a small preview of an image file (the batch list): longest side at most 256 px
+#[tauri::command]
+async fn file_thumb(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = io::load_rgba8(std::path::Path::new(&path)).map_err(|e| tr!("file rusak atau bukan gambar ({e:#})", "damaged file or not an image ({e:#})"))?;
+        let f = img.w.max(img.h).div_ceil(256).max(1);
+        let (tw, th) = (img.w.div_ceil(f), img.h.div_ceil(f));
+        Ok(raw(tw, th, 0, true, &box_rgba8(&img, 0, 0, tw, th, f)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn sep_job(state: &State<'_>) -> Result<Arc<SepJob>, String> {
@@ -1691,13 +1772,21 @@ fn safe_name(s: &str) -> String {
 /// `margin_mm` border) and the print order (`{stem}_urutan-cetak.txt`). `names` = the
 /// ink names in the user's language, film order.
 #[tauri::command]
-async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, state: State<'_>) -> Result<Vec<String>, String> {
+async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Option<u32>, unique: Option<bool>, state: State<'_>) -> Result<Vec<String>, String> {
     let sj = sep_job(&state)?;
+    if gen.is_some_and(|g| g != sj.gen) {
+        return Err(tr!("Separasi sudah diganti, ulangi", "The separation was replaced, try again"));
+    }
     if !(margin_mm.is_finite() && (0.0..=50.0).contains(&margin_mm)) {
         return Err(tr!("Margin film harus 0 sampai 50 mm", "Film margin must be 0–50 mm"));
     }
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
         let out = PathBuf::from(if path.to_lowercase().ends_with(".png") { path } else { format!("{path}.png") });
+        // batch: never overwrite (name-2.png, name-3.png ...)
+        let out = match (unique == Some(true), out.parent(), out.file_stem()) {
+            (true, Some(dir), Some(stem)) => free_path(dir, &stem.to_string_lossy()),
+            _ => out,
+        };
         let stem = out.with_extension("");
         let mut written = Vec::new();
         let (w, h) = (sj.plan.w, sj.plan.h);
@@ -2385,6 +2474,8 @@ pub fn run() {
             load_project,
             find_project_image,
             batch_export,
+            sep_batch_one,
+            file_thumb,
             batch_cancel,
             ai_upscale,
             keep_ai_image,

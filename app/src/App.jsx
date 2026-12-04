@@ -520,8 +520,10 @@ export default function App() {
   }
 
   const pick = async () => {
-    const p = await open({ multiple: false, filters: IMG_FILTERS() })
-    if (p) openPath(Array.isArray(p) ? p[0] : p)
+    const p = await open({ multiple: true, filters: IMG_FILTERS() })
+    const ps = Array.isArray(p) ? p : p ? [p] : []
+    if (ps.length > 1) toBatchRef.current(ps)
+    else if (ps.length) openPath(ps[0])
   }
 
   useEffect(() => {
@@ -532,7 +534,7 @@ export default function App() {
           if (ev.payload.type === 'drop' && ev.payload.paths?.length) {
             if (tabRef.current === 'batch') {
               const ims = ev.payload.paths.filter((x) => /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(x))
-              if (ims.length) setBatch((b) => (b.running ? b : { ...b, files: [...new Set([...b.files, ...ims])].sort((x, y) => x.localeCompare(y)), dir: b.dir || ims[0].replace(/[\\/][^\\/]*$/, ''), log: [], done: null }))
+              if (ims.length) toBatchRef.current(ims)
               return
             }
             if (tabRef.current === 'gang') {
@@ -541,6 +543,9 @@ export default function App() {
               else flash(L('Di Gang sheet hanya gambar (PNG, JPG, TIFF, WebP) yang bisa ditambahkan.', 'Only images (PNG, JPG, TIFF, WebP) can be added to a gang sheet.'))
               return
             }
+            // several images dropped on the Design tab: export them all (batch)
+            const ims = ev.payload.paths.filter((x) => /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(x))
+            if (ims.length > 1) return toBatchRef.current(ims)
             const p = ev.payload.paths[0]
             if (/\.szproj$/i.test(p)) openProject(p)
             else openPath(p)
@@ -557,12 +562,12 @@ export default function App() {
   const job = useMemo(() => JSON.parse(jobKey), [jobKey])
   // undo / redo across an AI step: wait until the image of these settings is open
   const otherSrc = !!s._src && s._src.path !== imgPath && s._src.path !== lostSrc
-  // DTF <-> sablon: the image, crop and strokes stay; batch / gang sheet are DTF only
+  // DTF <-> sablon: the image, crop and strokes stay; the gang sheet is DTF only
   const chooseMode = (m) => {
     set({ printMode: m })
     setHome(false)
     if (m === 'sablon') {
-      setTab('desain')
+      setTab((v) => (v === 'gang' ? 'desain' : v))
       if (sec === 'halftone') setSec('warna')
     } else if (sec === 'warna') setSec('halftone')
     setFilmView(null)
@@ -595,7 +600,9 @@ export default function App() {
     const own = f.src != null && s.sepInks[f.src] && s.sepInks[f.src].rgb.every((v, k) => v === f.rgb[k]) ? s.sepInks[f.src].name : undefined
     return inkLabel(f.rgb, f.role, own)
   }
-  const procKey = sablon ? `${jobKey}|${sepKey}` : jobKey
+  // a sablon batch replaces the current separation: run the open image again after it
+  const [reproc, setReproc] = useState(0)
+  const procKey = sablon ? `${jobKey}|${sepKey}|${reproc}` : jobKey
   useEffect(() => {
     if (!img || otherSrc) return
     const id = ++reqId.current
@@ -633,7 +640,7 @@ export default function App() {
       }
     }, sablon ? 500 : 350)
     return () => clearTimeout(t)
-  }, [job, img, otherSrc, sablon, sablon ? sepKey : ''])
+  }, [job, img, otherSrc, sablon, sablon ? sepKey : '', reproc])
 
   // ---------------------------------------------------------------- progressive render
   // overview refreshes are serialised; kinds asked for while one runs are queued
@@ -904,17 +911,86 @@ export default function App() {
     return () => uns.forEach((u) => u())
   }, [])
   const dirOf = (p) => p.replace(/[\\/][^\\/]*$/, '')
+  // add images to the batch list (no doubles, sorted) and show the batch tab
+  const toBatch = (paths) => {
+    const ims = paths.filter((x) => /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(x))
+    if (!ims.length) return
+    setBatch((b) => (b.running ? b : { ...b, files: [...new Set([...b.files, ...ims])].sort((x, y) => x.localeCompare(y)), dir: b.dir || dirOf(ims[0]), log: [], done: null }))
+    setHome(false)
+    if (tabRef.current !== 'batch') {
+      setTab('batch')
+      flash(L(`${ims.length} gambar masuk ke Export banyak.`, `${ims.length} images added to Batch export.`))
+    }
+  }
+  const toBatchRef = useRef(toBatch)
+  toBatchRef.current = toBatch
   const pickBatchFiles = async () => {
     const p = await open({ multiple: true, filters: IMG_FILTERS() })
-    if (!p) return
-    const files = (Array.isArray(p) ? p : [p]).slice().sort((a, b) => a.localeCompare(b))
-    setBatch((b) => ({ ...b, files, dir: b.dir || dirOf(files[0]), log: [], done: null }))
+    if (p) toBatch(Array.isArray(p) ? p : [p])
   }
+  const removeBatchFile = (p) => setBatch((b) => (b.running ? b : { ...b, files: b.files.filter((x) => x !== p), log: [], done: null }))
+  // small previews of the batch images (loaded one after the other, kept per path)
+  const [thumbs, setThumbs] = useState({})
+  const thumbBusy = useRef(false)
+  useEffect(() => {
+    if (thumbBusy.current) return
+    const todo = batch.files.filter((p) => !(p in thumbs))
+    if (!todo.length) return
+    thumbBusy.current = true
+    ;(async () => {
+      const got = {}
+      for (const p of todo) {
+        try {
+          got[p] = unpack(await invoke('file_thumb', { path: p }))?.canvas.toDataURL() || null
+        } catch (_) {
+          got[p] = null
+        }
+        setThumbs((t) => ({ ...t, [p]: got[p] }))
+      }
+      thumbBusy.current = false
+      setThumbs((t) => ({ ...t }))
+    })()
+  }, [batch.files, thumbs])
   const pickBatchDir = async () => {
     const p = await open({ directory: true, multiple: false, defaultPath: batch.dir || undefined })
     if (p) setBatch((b) => ({ ...b, dir: Array.isArray(p) ? p[0] : p }))
   }
+  const sepBatchStop = useRef(false)
+  const startSepBatch = async () => {
+    const js = toJob(s)
+    const sep = toSep(s, catPalette, extraPalette)
+    const fitCm = s.batchFit === 'kotak' ? [Number(s.batchW), Number(s.batchH)] : null
+    const { files, dir } = batch
+    const slash = dir.includes('\\') ? '\\' : '/'
+    sepBatchStop.current = false
+    setBatch((b) => ({ ...b, running: true, cur: null, log: [], done: null }))
+    let ok = 0
+    let failed = 0
+    const n = files.length
+    for (let i = 0; i < n && !sepBatchStop.current; i++) {
+      const name = files[i].split(/[\\/]/).pop()
+      setBatch((b) => ({ ...b, cur: { i, n, name, state: 'sep', frac: 0 } }))
+      let it
+      try {
+        const r = await invoke('sep_batch_one', { path: files[i], job: js, sep, fitCm })
+        const base = name.replace(/\.[^.]+$/, '')
+        const out = `${dir}${slash}${base}_${r.width_cm.toFixed(0)}x${r.height_cm.toFixed(0)}cm_sablon_${r.films.length}film.png`
+        const w = await invoke('sep_export', { path: out, names: r.films.map(filmLabel), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true })
+        ok++
+        it = { i, n, name, state: 'ok', frac: 1, msg: w[0], films: r.films.length }
+      } catch (e) {
+        failed++
+        it = { i, n, name, state: 'gagal', frac: 0, msg: String(e) }
+      }
+      setBatch((b) => ({ ...b, log: [...b.log, it] }))
+    }
+    const cancelled = sepBatchStop.current
+    setBatch((b) => ({ ...b, running: false, cur: null, done: { ok, failed, cancelled } }))
+    setReproc((x) => x + 1)
+    flash(cancelled ? L(`Export banyak dihentikan: ${ok} berhasil, ${failed} gagal.`, `Batch export stopped: ${ok} done, ${failed} failed.`) : L(`Export banyak selesai: ${ok} berhasil, ${failed} gagal.`, `Batch export finished: ${ok} done, ${failed} failed.`))
+  }
   const startBatch = async () => {
+    if (sablon) return startSepBatch()
     const js = toJob(s)
     const ss = js.settings
     const pat = typeof ss.pattern === 'string' ? ss.pattern : `grain-${ss.pattern.grain}`
@@ -1004,8 +1080,8 @@ export default function App() {
       <button className="tb icon" type="button" title={L('Ulangi (Ctrl Y)', 'Redo (Ctrl Y)')} disabled={!histN[1] || cropping} onClick={redo}><Icon name="redo" /></button>
       <span className="grow" />
       <nav className="tabs">
-        {[['desain', 'brush', L('Desain', 'Design')], ...(sablon ? [] : [['batch', 'files', L('Export banyak', 'Batch')], ['gang', 'grid', 'Gang sheet']])].map(([v, ic, l]) => (
-          <button key={v} type="button" className={tab === v ? 'tab on' : 'tab'} onClick={() => setTab(v)}>
+        {[['desain', 'brush', L('Desain', 'Design')], ['batch', 'files', L('Export banyak', 'Batch')], ...(sablon ? [] : [['gang', 'grid', 'Gang sheet']])].map(([v, ic, l]) => (
+          <button key={v} type="button" className={tab === v && !home ? 'tab on' : 'tab'} onClick={() => { setTab(v); setHome(false) }}>
             <Icon name={ic} /><span>{l}</span>
           </button>
         ))}
@@ -2026,11 +2102,54 @@ export default function App() {
     </aside>
   )
 
+  const batchStatus = (i) => {
+    const lg = batch.log.find((x) => x.i === i)
+    if (lg) return lg.state === 'ok' ? ['b-ok', sablon ? L(`✓ ${lg.films} film tersimpan`, `✓ ${lg.films} films saved`) : L('✓ tersimpan', '✓ saved')] : ['b-bad', `✗ ${lg.msg}`]
+    if (!batch.running) return ['', '']
+    const c = batch.cur
+    if (c?.i !== i) return ['b-wait', L('menunggu', 'waiting')]
+    return ['b-run', c.state === 'render' ? L(`memproses ${Math.round(c.frac * 100)} %`, `rendering ${Math.round(c.frac * 100)} %`) : c.state === 'ai' ? `AI ${Math.round(c.frac * 100)} %` : c.state === 'sep' ? L('memisahkan warna…', 'separating…') : L('menyiapkan…', 'preparing…')]
+  }
+  const batchStage = (
+    <main className="stage">
+      {batch.files.length ? (
+        <div className="batchgrid">
+          {batch.files.map((p, i) => {
+            const [cls, msg] = batchStatus(i)
+            const file = p.split(/[\\/]/).pop()
+            return (
+              <figure key={p} className={'bcard ' + cls} title={`${p}${msg ? '\n' + msg : ''}`}>
+                <div className="bthumb">{thumbs[p] ? <img src={thumbs[p]} alt="" /> : <Icon name={thumbs[p] === null ? 'alert' : 'image'} size={28} />}</div>
+                <figcaption>
+                  <span className="bname">{i + 1}. {file}</span>
+                  {msg && <span className="bmsg">{msg}</span>}
+                </figcaption>
+                {!batch.running && <button className="bdel" type="button" title={L('Hapus dari daftar', 'Remove from the list')} onClick={() => removeBatchFile(p)}><Icon name="x" size={14} /></button>}
+              </figure>
+            )
+          })}
+          {!batch.running && (
+            <button type="button" className="bcard badd" onClick={pickBatchFiles}><Icon name="plus" size={28} /><span>{L('Tambah gambar', 'Add images')}</span></button>
+          )}
+        </div>
+      ) : (
+        <div className="viewer empty" onClick={pickBatchFiles}>
+          <div>
+            <Icon name="files" size={40} />
+            <p className="big">{L('Pilih atau seret banyak gambar ke sini', 'Choose or drop many images here')}</p>
+            <p className="small">{sablon ? L('Mode Sablon: setiap gambar dipisah jadi film dengan pengaturan tab Desain.', 'Sablon mode: each image is separated into films with the Design tab settings.') : L('Mode DTF: setiap gambar dibuat file cetak dengan pengaturan tab Desain.', 'DTF mode: each image becomes a print file with the Design tab settings.')}</p>
+          </div>
+        </div>
+      )}
+    </main>
+  )
   const sideBatch = (
     <aside className="side">
       <div className="sidehead">
         <Icon name="files" size={18} /><b>{L('Export banyak', 'Batch export')}</b>
-        <Help text={L('Banyak gambar sekaligus dengan pengaturan tab Desain (kaos, DPI, halftone, tekstur). Background dihapus otomatis per gambar dan auto-trim ikut; crop, penghapus dan putar tidak ikut (khusus satu gambar). File bisa juga diseret ke jendela.', 'Many images at once with the Design tab settings (shirt, DPI, halftone, texture). The background is removed per image and auto-trim applies; crop, eraser and rotation do not (they belong to one image). You can also drop files on the window.')} />
+        <Help text={sablon
+          ? L('Banyak gambar sekaligus dengan pengaturan sablon tab Desain (kaos, set tinta, jumlah warna, LPI, spot warna). Tiap gambar dapat hasil simulasi, film per tinta dan urutan cetak sendiri. Background dihapus otomatis; crop, penghapus, kuas spot dan putar tidak ikut (khusus satu gambar). File bisa juga diseret ke jendela.', 'Many images at once with the sablon settings of the Design tab (shirt, ink set, number of colours, LPI, spot colours). Each image gets its own simulated print, one film per ink and print order. The background is removed automatically; crop, eraser, spot brush and rotation do not apply (they belong to one image). You can also drop files on the window.')
+          : L('Banyak gambar sekaligus dengan pengaturan tab Desain (kaos, DPI, halftone, tekstur). Background dihapus otomatis per gambar dan auto-trim ikut; crop, penghapus dan putar tidak ikut (khusus satu gambar). File bisa juga diseret ke jendela.', 'Many images at once with the Design tab settings (shirt, DPI, halftone, texture). The background is removed per image and auto-trim applies; crop, eraser and rotation do not (they belong to one image). You can also drop files on the window.')} />
       </div>
       <div className="scroll">
         <Row label={L('Ukuran', 'Size')} hint={s.batchFit === 'kotak' ? L('Muat dalam kotak: setiap desain dibesarkan sebesar mungkin tanpa melewati lebar maupun tinggi kotak; rasio tetap.', 'Fit in box: each design as large as possible within the box width and height; ratio kept.') : L('Lebar tetap: semua desain selebar ukuran di tab Desain → Ukuran; tinggi ikut rasio.', 'Fixed width: every design as wide as set in Design → Size; height follows.')}>
@@ -2043,23 +2162,23 @@ export default function App() {
             <NumField className="short" value={s.batchH} min={1} max={300} step={0.5} digits={1} onCommit={(v) => set({ batchH: v })} />
           </Row>
         ) : <p className="small">{L('Lebar', 'Width')} {fmt(s.widthCm)} cm · {s.dpi} DPI</p>}
-        <Row label={L('Perbesar AI', 'AI Upscale')} hint={L(`Gambar dengan resolusi efektif di bawah ${LOW_DPI} DPI diperbesar dulu dengan AI (2× atau 4×), kehalusan seperti di tab Desain → Gambar. Lebih lama, hasil lebih tajam.`, `Images below ${LOW_DPI} effective DPI are upscaled with AI first (2× or 4×), with the AI style of Design → Image. Slower, sharper.`)}>
+        {!sablon && <Row label={L('Perbesar AI', 'AI Upscale')} hint={L(`Gambar dengan resolusi efektif di bawah ${LOW_DPI} DPI diperbesar dulu dengan AI (2× atau 4×), kehalusan seperti di tab Desain → Gambar. Lebih lama, hasil lebih tajam.`, `Images below ${LOW_DPI} effective DPI are upscaled with AI first (2× or 4×), with the AI style of Design → Image. Slower, sharper.`)}>
           <input type="checkbox" checked={s.batchAi} disabled={batch.running} onChange={(e) => set({ batchAi: e.target.checked })} />
-        </Row>
+        </Row>}
         <div className="btnrow">
           <button className="btn" type="button" disabled={batch.running} onClick={pickBatchFiles}><Icon name="image" /><span>{L('Pilih gambar…', 'Choose images…')}</span></button>
           <button className="btn" type="button" disabled={batch.running || !batch.files.length} onClick={pickBatchDir}><Icon name="folder" /><span>{L('Folder hasil…', 'Output folder…')}</span></button>
         </div>
         {batch.files.length > 0 && (
           <p className="small">
-            <b>{L(`${batch.files.length} gambar`, `${batch.files.length} images`)}</b>: {batch.files.slice(0, 3).map((f) => f.split(/[\\/]/).pop()).join(', ')}{batch.files.length > 3 ? ', …' : ''}
+            <b>{L(`${batch.files.length} gambar`, `${batch.files.length} images`)}</b>{sablon ? L(' · sablon: simulasi + film + urutan cetak per gambar', ' · sablon: simulated print + films + print order per image') : ''}
             <br />{L('Disimpan ke:', 'Saved to:')} <span className="mono">{batch.dir}</span>
           </p>
         )}
         {batch.running && (
           <p className="small">
             {batch.cur ? L(`Gambar ${batch.cur.i + 1} dari ${batch.cur.n}: ${batch.cur.name}`, `Image ${batch.cur.i + 1} of ${batch.cur.n}: ${batch.cur.name}`) : L('Menyiapkan…', 'Preparing…')}
-            {batch.cur?.state === 'render' ? ` · ${Math.round(batch.cur.frac * 100)} %` : batch.cur?.state === 'ai' ? ` · AI ${Math.round(batch.cur.frac * 100)} %` : ''}
+            {batch.cur?.state === 'render' ? ` · ${Math.round(batch.cur.frac * 100)} %` : batch.cur?.state === 'ai' ? ` · AI ${Math.round(batch.cur.frac * 100)} %` : batch.cur?.state === 'sep' ? L(' · memisahkan warna…', ' · separating…') : ''}
             <span className="pbar"><span style={{ width: `${batch.cur ? ((batch.cur.i + (batch.cur.state === 'render' ? batch.cur.frac : 0)) / batch.cur.n) * 100 : 0}%` }} /></span>
           </p>
         )}
@@ -2080,7 +2199,7 @@ export default function App() {
             <Icon name="download" size={18} /><span>{batch.files.length ? L(`Mulai export ${batch.files.length} gambar`, `Export ${batch.files.length} images`) : L('Mulai export', 'Start export')}</span>
           </button>
         ) : (
-          <button className="btn wide big" type="button" onClick={() => invoke('batch_cancel')}><Icon name="x" size={18} /><span>{L('Hentikan', 'Stop')}</span></button>
+          <button className="btn wide big" type="button" onClick={() => (sablon ? (sepBatchStop.current = true) : invoke('batch_cancel'))}><Icon name="x" size={18} /><span>{L('Hentikan', 'Stop')}</span></button>
         )}
         {toastEl}
       </footer>
@@ -2091,7 +2210,7 @@ export default function App() {
     <div className="shell">
       {topbar}
       <div className="app">
-        {stage}
+        {tab === 'batch' ? batchStage : stage}
         {tab === 'batch' ? sideBatch : sideDesain}
       </div>
       <UpdateBar u={upd} />
