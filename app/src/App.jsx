@@ -735,6 +735,7 @@ export default function App() {
     notes: {
       design: design || img?.name || '',
       date: new Date().toLocaleString(getLang() === 'id' ? 'id-ID' : 'en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
+      tz_min: -new Date().getTimezoneOffset(),
       extra: [
         [L('Kaos', 'Shirt'), shirtText()],
         [L('Separasi', 'Separation'), `${s.sepMethod === 'simulasi' ? L('Simulasi', 'Simulated process') : s.sepMethod === 'index' ? 'Index' : 'Spot'} · ${setText()}`],

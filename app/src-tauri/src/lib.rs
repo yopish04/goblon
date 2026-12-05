@@ -1817,6 +1817,8 @@ struct FilmNotes {
     date: String,
     /// more key / value lines (shirt, mode, ink catalogue ...)
     extra: Vec<(String, String)>,
+    /// the user's time zone, minutes east of UTC (file times in the ZIP)
+    tz_min: i32,
 }
 
 /// the film output options of sep_export
@@ -2078,7 +2080,7 @@ fn write_sep(sj: &SepJob, path: String, names: &[String], margin_mm: f64, unique
             let tmp = std::env::temp_dir().join(format!("studiozea-zip-{}-{}", std::process::id(), GEN.load(Ordering::Relaxed)));
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-            let r = write_files(&tmp).and_then(|files| zip_files(&main, &files).map_err(save_err));
+            let r = write_files(&tmp).and_then(|files| zip_files(&main, &files, out.notes.tz_min).map_err(save_err));
             let _ = std::fs::remove_dir_all(&tmp);
             r?;
             vec![main.clone()]
@@ -2109,15 +2111,32 @@ fn write_sep(sj: &SepJob, path: String, names: &[String], margin_mm: f64, unique
     Ok(written.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
 }
 
+/// now as a ZIP file time, `tz_min` minutes east of UTC
+fn zip_now(tz_min: i32) -> zip::DateTime {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) + tz_min.clamp(-900, 900) as i64 * 60;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // days since 1970-01-01 to a civil date (H. Hinnant)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    zip::DateTime::from_date_and_time(y as u16, m as u8, d as u8, (rem / 3600) as u8, (rem / 60 % 60) as u8, (rem % 60) as u8).unwrap_or_default()
+}
+
 /// `files` into the ZIP `path` (stored: PNG and PDF are compressed already)
-fn zip_files(path: &std::path::Path, files: &[PathBuf]) -> anyhow::Result<()> {
+fn zip_files(path: &std::path::Path, files: &[PathBuf], tz_min: i32) -> anyhow::Result<()> {
     use std::io::Write as _;
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
     let r = (|| -> anyhow::Result<()> {
         let mut z = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&part)?));
-        let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+        let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true).last_modified_time(zip_now(tz_min));
         for f in files {
             let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             z.start_file(name, opt)?;
@@ -2927,7 +2946,7 @@ mod tests {
                 assert!(e.contains("22"), "{e}");
             }
             // the other formats: one ZIP (all the files), one PDF, one PSD + info PDF
-            let notes = FilmNotes { design: name.into(), date: "05-12-2026 10:00".into(), extra: vec![("Kaos".into(), "Hitam #1A1A1A".into())] };
+            let notes = FilmNotes { design: name.into(), date: "05-12-2026 10:00".into(), extra: vec![("Kaos".into(), "Hitam #1A1A1A".into())], tz_min: 420 };
             for (format, files) in [(FilmFormat::Zip, 1), (FilmFormat::Pdf, 1), (FilmFormat::Psd, 2)] {
                 let marks = filmout::Marks { left: false, right: false, corners: true, shape: filmout::MarkShape::Target, ..Default::default() };
                 let o = FilmOut { format, marks, notes: notes.clone() };
@@ -2937,8 +2956,9 @@ mod tests {
                 let b = std::fs::read(&w[0]).unwrap();
                 match format {
                     FilmFormat::Zip => {
-                        let z = zip::ZipArchive::new(std::io::Cursor::new(&b)).unwrap();
+                        let mut z = zip::ZipArchive::new(std::io::Cursor::new(&b)).unwrap();
                         assert_eq!(z.len(), infos.len() + 3, "{name}: zip entries");
+                        assert!(z.by_index(0).unwrap().last_modified().unwrap().year() >= 2026, "zip file time");
                         let names_in: Vec<&str> = z.file_names().collect();
                         assert!(names_in.iter().any(|n| n.ends_with("_info.pdf")) && names_in.iter().any(|n| n.ends_with("_01_tinta-1.png")), "{names_in:?}");
                     }
