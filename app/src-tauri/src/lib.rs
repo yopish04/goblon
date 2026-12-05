@@ -1616,7 +1616,7 @@ fn sep_keep(built: SepBuilt, prep: &Prepared, t0: Instant, text_words: Option<us
 /// (with this `gen`) writes it; the open image stays as it is
 #[tauri::command]
 async fn sep_batch_one(path: String, job: Job, sep: sablon::SepSettings, fit_cm: Option<[f64; 2]>, state: State<'_>) -> Result<SepResult, String> {
-    let mut job = any_image_job(job)?;
+    let job = any_image_job(job)?;
     sep.check().map_err(eng)?;
     match fit_cm {
         Some([bw, bh]) if !(bw.is_finite() && bh.is_finite() && (0.5..=300.0).contains(&bw) && (0.5..=300.0).contains(&bh)) => {
@@ -1630,33 +1630,36 @@ async fn sep_batch_one(path: String, job: Job, sep: sablon::SepSettings, fit_cm:
         j.cancel.store(true, Ordering::Release);
     }
     let t0 = Instant::now();
-    let r = tauri::async_runtime::spawn_blocking(move || -> Result<Option<(SepBuilt, Arc<Prepared>, Option<usize>)>, String> {
-        let img = io::load_rgba8(std::path::Path::new(&path)).map_err(|e| tr!("file rusak atau bukan gambar ({e:#})", "damaged file or not an image ({e:#})"))?;
-        if img.w * img.h > MAX_SOURCE_PX {
-            return Err(tr!("gambar terlalu besar ({:.0} Mpx, maksimal {})", "image too large ({:.0} MP, max. {})", (img.w * img.h) as f64 / 1e6, MAX_SOURCE_PX / 1_000_000));
-        }
-        let text = if job.settings.protect_text { studiozea_engine::text::detect(&img).ok() } else { None };
-        let words = text.as_ref().map(|t| t.words);
-        let prep = {
-            let _one = PREP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let src = img.to_loaded();
-            drop(img);
-            studiozea_engine::prepare_source_text(&src, &job, text.as_ref())
-        };
-        job.width_cm = Some(match (fit_cm, job.width_cm) {
-            (Some([bw, bh]), _) => bw.min(bh * prep.w as f64 / prep.h as f64),
-            (None, cm) => cm.unwrap_or(0.0),
-        });
-        let source_overview = Arc::new(tone_overview(&prep.rgb, &prep.alpha, prep.w, prep.h, OVERVIEW_MAX));
-        let prep = Arc::new(prep);
-        Ok(sep_build(&prep, source_overview, &job, &sep, gen)?.map(|b| (b, prep, words)))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let r = tauri::async_runtime::spawn_blocking(move || sep_from_file(&path, job, &sep, fit_cm, gen))
+        .await
+        .map_err(|e| e.to_string())??;
     let Some((built, prep, words)) = r else {
         return Err(tr!("Dibatalkan (pengaturan berubah)", "Cancelled (settings changed)"));
     };
     sep_keep(built, &prep, t0, words, &state)
+}
+
+/// sep_batch_one without the app: open, prepare and separate one image file
+fn sep_from_file(path: &str, mut job: Job, sep: &sablon::SepSettings, fit_cm: Option<[f64; 2]>, gen: u32) -> Result<Option<(SepBuilt, Arc<Prepared>, Option<usize>)>, String> {
+    let img = io::load_rgba8(std::path::Path::new(&path)).map_err(|e| tr!("file rusak atau bukan gambar ({e:#})", "damaged file or not an image ({e:#})"))?;
+    if img.w * img.h > MAX_SOURCE_PX {
+        return Err(tr!("gambar terlalu besar ({:.0} Mpx, maksimal {})", "image too large ({:.0} MP, max. {})", (img.w * img.h) as f64 / 1e6, MAX_SOURCE_PX / 1_000_000));
+    }
+    let text = if job.settings.protect_text { studiozea_engine::text::detect(&img).ok() } else { None };
+    let words = text.as_ref().map(|t| t.words);
+    let prep = {
+        let _one = PREP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let src = img.to_loaded();
+        drop(img);
+        studiozea_engine::prepare_source_text(&src, &job, text.as_ref())
+    };
+    job.width_cm = Some(match (fit_cm, job.width_cm) {
+        (Some([bw, bh]), _) => bw.min(bh * prep.w as f64 / prep.h as f64),
+        (None, cm) => cm.unwrap_or(0.0),
+    });
+    let source_overview = Arc::new(tone_overview(&prep.rgb, &prep.alpha, prep.w, prep.h, OVERVIEW_MAX));
+    let prep = Arc::new(prep);
+    Ok(sep_build(&prep, source_overview, &job, sep, gen)?.map(|b| (b, prep, words)))
 }
 
 /// a small preview of an image file (the batch list): longest side at most 256 px
@@ -1780,49 +1783,52 @@ async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Optio
     if !(margin_mm.is_finite() && (0.0..=50.0).contains(&margin_mm)) {
         return Err(tr!("Margin film harus 0 sampai 50 mm", "Film margin must be 0–50 mm"));
     }
-    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
-        let out = PathBuf::from(if path.to_lowercase().ends_with(".png") { path } else { format!("{path}.png") });
-        // batch: never overwrite (name-2.png, name-3.png ...)
-        let out = match (unique == Some(true), out.parent(), out.file_stem()) {
-            (true, Some(dir), Some(stem)) => free_path(dir, &stem.to_string_lossy()),
-            _ => out,
+    tauri::async_runtime::spawn_blocking(move || write_sep(&sj, path, &names, margin_mm, unique == Some(true)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// sep_export without the app: write separation `sj` (see there)
+fn write_sep(sj: &SepJob, path: String, names: &[String], margin_mm: f64, unique: bool) -> Result<Vec<String>, String> {
+    let out = PathBuf::from(if path.to_lowercase().ends_with(".png") { path } else { format!("{path}.png") });
+    // batch: never overwrite (name-2.png, name-3.png ...)
+    let out = match (unique, out.parent(), out.file_stem()) {
+        (true, Some(dir), Some(stem)) => free_path(dir, &stem.to_string_lossy()),
+        _ => out,
+    };
+    let stem = out.with_extension("");
+    let mut written = Vec::new();
+    let (w, h) = (sj.plan.w, sj.plan.h);
+    io::write_png_rows(w, h, sj.dpi, &out, |y0, y1| Ok(sj.preview.px[y0 * w * 4..y1 * w * 4].to_vec()))
+        .map_err(|e| tr!("Gagal menyimpan: {}", "Cannot save: {}", e))?;
+    written.push(out.to_string_lossy().into_owned());
+    let mut order = format!(
+        "{}\r\n{} × {} cm @ {:.0} DPI · film {:.0} LPI {:.1}°\r\n\r\n",
+        tr!("Urutan cetak (sablon)", "Print order (screen printing)"),
+        fmt_cm(w as f64 / sj.dpi * 2.54),
+        fmt_cm(h as f64 / sj.dpi * 2.54),
+        sj.dpi,
+        sj.lpi,
+        sj.angle
+    );
+    for (i, film) in sj.films.iter().enumerate() {
+        let name = names.get(i).cloned().unwrap_or_else(|| format!("{:?}", film.role));
+        let hex = format!("{:02X}{:02X}{:02X}", film.ink.rgb[0], film.ink.rgb[1], film.ink.rgb[2]);
+        let p = PathBuf::from(format!("{}_{:02}_{}.png", stem.display(), i + 1, safe_name(&name)));
+        let label: String = format!("{} {} #{hex}", i + 1, name).chars().filter(|c| c.is_ascii()).collect();
+        sablon::save_film(film, sj.dpi, margin_mm, &label, &p).map_err(|e| tr!("Gagal menyimpan film: {}", "Cannot save the film: {}", e))?;
+        let screen = match film.angle {
+        Some(a) if film.inverted => format!(" · {a:.1}° {}", tr!("titik dibalik", "inverted dots")),
+        Some(a) => format!(" · {a:.1}°"),
+        None => String::new(),
         };
-        let stem = out.with_extension("");
-        let mut written = Vec::new();
-        let (w, h) = (sj.plan.w, sj.plan.h);
-        io::write_png_rows(w, h, sj.dpi, &out, |y0, y1| Ok(sj.preview.px[y0 * w * 4..y1 * w * 4].to_vec()))
-            .map_err(|e| tr!("Gagal menyimpan: {}", "Cannot save: {}", e))?;
-        written.push(out.to_string_lossy().into_owned());
-        let mut order = format!(
-            "{}\r\n{} × {} cm @ {:.0} DPI · film {:.0} LPI {:.1}°\r\n\r\n",
-            tr!("Urutan cetak (sablon)", "Print order (screen printing)"),
-            fmt_cm(w as f64 / sj.dpi * 2.54),
-            fmt_cm(h as f64 / sj.dpi * 2.54),
-            sj.dpi,
-            sj.lpi,
-            sj.angle
-        );
-        for (i, film) in sj.films.iter().enumerate() {
-            let name = names.get(i).cloned().unwrap_or_else(|| format!("{:?}", film.role));
-            let hex = format!("{:02X}{:02X}{:02X}", film.ink.rgb[0], film.ink.rgb[1], film.ink.rgb[2]);
-            let p = PathBuf::from(format!("{}_{:02}_{}.png", stem.display(), i + 1, safe_name(&name)));
-            let label: String = format!("{} {} #{hex}", i + 1, name).chars().filter(|c| c.is_ascii()).collect();
-            sablon::save_film(film, sj.dpi, margin_mm, &label, &p).map_err(|e| tr!("Gagal menyimpan film: {}", "Cannot save the film: {}", e))?;
-            let screen = match film.angle {
-                Some(a) if film.inverted => format!(" · {a:.1}° {}", tr!("titik dibalik", "inverted dots")),
-                Some(a) => format!(" · {a:.1}°"),
-                None => String::new(),
-            };
-            order.push_str(&format!("{:2}. {name} #{hex} ({:.0} %){screen}\r\n", i + 1, film.bits.coverage() * 100.0));
-            written.push(p.to_string_lossy().into_owned());
-        }
-        let txt = PathBuf::from(format!("{}_urutan-cetak.txt", stem.display()));
-        std::fs::write(&txt, order).map_err(|e| e.to_string())?;
-        written.push(txt.to_string_lossy().into_owned());
-        Ok(written)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        order.push_str(&format!("{:2}. {name} #{hex} ({:.0} %){screen}\r\n", i + 1, film.bits.coverage() * 100.0));
+        written.push(p.to_string_lossy().into_owned());
+    }
+    let txt = PathBuf::from(format!("{}_urutan-cetak.txt", stem.display()));
+    std::fs::write(&txt, order).map_err(|e| e.to_string())?;
+    written.push(txt.to_string_lossy().into_owned());
+    Ok(written)
 }
 
 fn fmt_cm(v: f64) -> String {
@@ -2553,6 +2559,71 @@ mod tests {
         assert!(files[0].exists(), "protected entry kept");
         assert!(!files[1].exists() && !files[2].exists(), "oldest deleted");
         assert!(files[3..].iter().all(|f| f.exists()), "newest kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// sablon batch with real image files: each image separated and written with its
+    /// films and print order, no file overwritten, a damaged file reported, fit-in-box
+    #[test]
+    fn sablon_batch_real_files() {
+        let dir = std::env::temp_dir().join(format!("sz_sepbatch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engine/tests/data");
+        std::fs::copy(data.join("text_sample.jpg"), dir.join("teks.jpg")).unwrap();
+        std::fs::copy(data.join("muted_photo_colours.png"), dir.join("foto.png")).unwrap();
+        // a logo: red disk and blue bar on a transparent background
+        let (w, h) = (400, 300);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let q = (y * w + x) * 4;
+                let disk = (x as f32 - 140.0).powi(2) + (y as f32 - 150.0).powi(2) < 90.0f32.powi(2);
+                let bar = (250..370).contains(&x) && (60..240).contains(&y);
+                if disk || bar {
+                    px[q..q + 4].copy_from_slice(&if disk { [220, 30, 40, 255] } else { [20, 70, 200, 255] });
+                }
+            }
+        }
+        io::save_rgba8(&io::Rgba8 { w, h, px, has_alpha: true }, &dir.join("logo.png")).unwrap();
+        std::fs::write(dir.join("rusak.png"), b"bukan gambar").unwrap();
+        let out = dir.join("hasil");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let mut job = Job::default();
+        job.width_cm = Some(20.0);
+        job.settings.dpi = 150.0;
+        let sep = sablon::SepSettings::default();
+        let mut films_total = 0;
+        for (name, fit) in [("teks.jpg", None), ("foto.png", None), ("logo.png", Some([10.0, 10.0]))] {
+            let (built, _prep, _) = sep_from_file(dir.join(name).to_str().unwrap(), job.clone(), &sep, fit, GEN.load(Ordering::Acquire)).unwrap().expect("not cancelled");
+            let (sj, infos, _, _, delta_e, _) = built;
+            let cm = (sj.plan.w as f64 / sj.dpi * 2.54, sj.plan.h as f64 / sj.dpi * 2.54);
+            match fit {
+                None => assert!((cm.0 - 20.0).abs() < 0.1, "{name}: width {cm:?}"),
+                Some([bw, bh]) => assert!(cm.0 <= bw + 0.1 && cm.1 <= bh + 0.1 && (cm.0 > bw - 0.1 || cm.1 > bh - 0.1), "{name}: box {cm:?}"),
+            }
+            assert!(!infos.is_empty(), "{name}: films");
+            let names: Vec<String> = (0..infos.len()).map(|i| format!("tinta {}", i + 1)).collect();
+            let stem = name.split('.').next().unwrap();
+            let p = out.join(format!("{stem}_sablon.png")).to_string_lossy().into_owned();
+            let written = write_sep(&sj, p.clone(), &names, 5.0, true).unwrap();
+            assert_eq!(written.len(), infos.len() + 2, "{name}: print + films + order");
+            for f in &written {
+                assert!(std::fs::metadata(f).unwrap().len() > 0, "{f}");
+            }
+            films_total += infos.len();
+            println!("{name}: {:.1} x {:.1} cm, {} films, delta E {delta_e:.2}", cm.0, cm.1, infos.len());
+            // the same name again: a second set next to it, nothing overwritten
+            if name == "logo.png" {
+                let again = write_sep(&sj, p, &names, 5.0, true).unwrap();
+                assert!(again[0].ends_with("logo_sablon-2.png"), "{}", again[0]);
+                assert!(written.iter().all(|f| !again.contains(f)));
+            }
+        }
+        assert!(films_total >= 6);
+        let Err(e) = sep_from_file(dir.join("rusak.png").to_str().unwrap(), job.clone(), &sep, None, GEN.load(Ordering::Acquire)) else { panic!("damaged file accepted") };
+        // (the message language is a global other tests switch)
+        assert!(e.contains("rusak") || e.contains("damaged"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
