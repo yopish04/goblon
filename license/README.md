@@ -1,5 +1,9 @@
 # StudioZea licence server
 
+**On hold: the app does not use licences yet** (the app side was taken out again, commit
+"Licence on hold"; reverting that commit brings it back: licence check in Rust, licence
+window, owner licence manager, locked exports after the trial).
+
 Supabase project `studiozea-lisensi` (ref `oepnwjjjzmvfxfyirrpc`).
 
 - `supabase/migrations/`: tables `licenses`, `activations`, `trials`, `admins` (RLS on,
