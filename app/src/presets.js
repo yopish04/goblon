@@ -160,6 +160,19 @@ export const DEFAULTS = {
   sepMaxDot: 100, // % : white films in gradients at most this (no flat white patches); 100 = off
   sepStrongInks: false, // dark shirts: strong automatic inks only (no pastel / cream ink)
   sepMargin: 12,
+  // film output: one ZIP (films PNG + simulation + info page), separate PNG files, one PDF
+  // (info page + a page per film at real size) or one PSD (spot channels) + info PDF
+  sepFormat: 'zip',
+  // registration marks on every film: at the middle of which borders, corner marks, the
+  // symbol, its overall size and line (mm)
+  regTop: true,
+  regBottom: true,
+  regLeft: true,
+  regRight: true,
+  regCorners: false,
+  regShape: 'lingkaran',
+  regSize: 10,
+  regLine: 0.25,
 }
 
 /** ready-made separation setups (Sablon). 'pro': learnt from hand-made film separations
@@ -293,6 +306,8 @@ const ENUMS = {
   sepDots: ['satu-sudut', 'roset', 'interlock'],
   sepBase: ['auto', 'ya', 'tidak'],
   sepShape: SHAPES.map(([v]) => v),
+  sepFormat: ['zip', 'png', 'pdf', 'psd'],
+  regShape: ['lingkaran', 'silang', 'target', 'kotak', 'berlian'],
 }
 
 export const BRUSH_MODES = ['hapus', 'kembalikan', 'teks', 'bukan-teks', 'spot-tambah', 'spot-hapus']
@@ -331,6 +346,8 @@ function okValue(k, v) {
   if (k === 'sepSpots') return okSpots(v)
   if (k === 'distress') return Array.isArray(v) && v.length <= 4 && v.every((l) => l && typeof l === 'object' && (l.path === null || typeof l.path === 'string'))
   if (k === 'angle' || k === 'bgTolerance' || k === 'sepWhiteAngle') return v === null || Number.isFinite(v)
+  if (k === 'regSize') return Number.isFinite(v) && v >= 3 && v <= 30
+  if (k === 'regLine') return Number.isFinite(v) && v >= 0.05 && v <= 2
   if (k === 'rosette' || k === 'bgPockets') return v === null || typeof v === 'boolean'
   if (typeof d === 'number') return Number.isFinite(v)
   return typeof v === typeof d
@@ -443,3 +460,24 @@ export function inkName(rgb, role) {
 }
 export const rgbHex = (c) => '#' + c.map((v) => v.toString(16).padStart(2, '0')).join('')
 export const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16))
+
+/** registration mark symbols: setting -> engine name */
+export const REG_SHAPES = { lingkaran: 'cross-circle', silang: 'cross', target: 'target', kotak: 'square', berlian: 'diamond' }
+
+/** the registration marks of the settings, for the engine */
+export const toMarks = (s) => ({
+  top: !!s.regTop,
+  bottom: !!s.regBottom,
+  left: !!s.regLeft,
+  right: !!s.regRight,
+  corners: !!s.regCorners,
+  shape: REG_SHAPES[s.regShape] || 'cross-circle',
+  size_mm: Number(s.regSize) || 10,
+  line_mm: Number(s.regLine) || 0.25,
+})
+
+/** the film border (mm) the marks need (as Marks::min_margin_mm in the engine) */
+export const marksMinMargin = (m) => Math.max(
+  m.top || m.bottom || m.left || m.right ? m.size_mm + m.line_mm + 1 : 0,
+  m.corners ? 1.5 + 2 + m.line_mm : 0,
+)

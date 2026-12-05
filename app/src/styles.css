@@ -423,3 +423,9 @@ input.tiny { width: 54px; flex: none; }
 .bcard.badd { align-items: center; justify-content: center; gap: 6px; min-height: 180px; border-style: dashed; color: var(--muted); cursor: pointer; font: inherit; }
 .bcard.badd:hover { border-color: var(--line-hover); color: var(--text); }
 .segico { display: inline-flex; align-items: center; gap: 4px; }
+/* sablon: film output group */
+.subhead { margin: 14px 0 2px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.regsides { margin: 0; }
+.regshapes button { display: inline-flex; align-items: center; justify-content: center; padding: 3px 7px; }
+.warnline { margin: 0 0 8px; padding: 6px 9px; border-radius: 6px; background: var(--warn-soft); color: var(--warn); }
+.warnline .link { color: inherit; font-weight: 600; }

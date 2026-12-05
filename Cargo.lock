@@ -4282,6 +4282,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "zip",
 ]
 
 [[package]]
@@ -4290,6 +4291,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "gemm",
  "image",
  "naga",

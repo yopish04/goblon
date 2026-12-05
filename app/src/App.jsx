@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import logoMark from './logo-mark.svg'
-import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode } from './presets.js'
+import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode, toMarks, marksMinMargin, REG_SHAPES } from './presets.js'
 import { BRANDS } from './merek.js'
 import { STD, STD_ID, ALL_ID, allCatalog, inkKind, catalogPalette, inkTitle, inkRef, inkLine, splitLine, findInk, okCatalogs, readXlsx, catalogsFromSheets, hexToRgb8, lab8, nearestIn, brandName, inkShort } from './katalog.js'
 import CanvasViewer from './CanvasViewer.jsx'
@@ -716,18 +716,48 @@ export default function App() {
   const canExport = current && done && done.gen === res.gen && !busyAll
 
   // ---------------------------------------------------------------- export
-  // sablon: the films (one PNG per ink, black on white with registration marks), the
-  // simulated print and the print order, all next to the chosen file name
+  // sablon: the films (black on white with registration marks), the simulated print and
+  // an info page (inks, sizes, print order, notes): one ZIP, separate PNG files, one PDF
+  // or one PSD (s.sepFormat)
   const filmNames = () => (res?.films || []).map(filmLabel)
+  const FORMAT_EXT = { zip: ['ZIP', 'zip'], png: ['PNG', 'png'], pdf: ['PDF', 'pdf'], psd: ['Photoshop (PSD)', 'psd'] }
+  const shirtText = () => (s.shirtType === 'hitam' ? L('Hitam', 'Black') : s.shirtType === 'putih' ? L('Putih', 'White') : L(`Warna ${s.shirtColor}`, `Colour ${s.shirtColor}`))
+  const setText = () => {
+    if (s.sepSet === 'katalog') return activeCat.id === STD_ID ? L('Pantone sablon standar', 'Standard Pantone screen-print') : activeCat.id === ALL_ID ? L('Semua merek', 'All brands') : activeCat.name
+    if (s.sepSet === 'cmyk') return 'CMYK'
+    if (s.sepSet === 'grayscale') return L('Grayscale / monokrom', 'Grayscale / monochrome')
+    const o = setOpts.find((x) => x[0] === s.sepSet)
+    return o ? L(o[1], o[2]) : s.sepSet
+  }
+  const filmOut = (design) => ({
+    format: s.sepFormat,
+    marks: toMarks(s),
+    notes: {
+      design: design || img?.name || '',
+      date: new Date().toLocaleString(getLang() === 'id' ? 'id-ID' : 'en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
+      extra: [
+        [L('Kaos', 'Shirt'), shirtText()],
+        [L('Separasi', 'Separation'), `${s.sepMethod === 'simulasi' ? L('Simulasi', 'Simulated process') : s.sepMethod === 'index' ? 'Index' : 'Spot'} · ${setText()}`],
+      ],
+    },
+  })
+  const savedText = (files) => {
+    const dir = files[0].replace(/[\\/][^\\/]*$/, '')
+    const n = res?.films?.length || 0
+    if (s.sepFormat === 'zip') return L(`Tersimpan 1 file ZIP (${n} film + simulasi + lembar info): ${files[0]}`, `Saved 1 ZIP file (${n} films + simulation + info sheet): ${files[0]}`)
+    if (s.sepFormat === 'pdf') return L(`Tersimpan 1 PDF (lembar info + ${n} halaman film ukuran asli): ${files[0]}`, `Saved 1 PDF (info sheet + ${n} film pages at real size): ${files[0]}`)
+    if (s.sepFormat === 'psd') return L(`Tersimpan PSD (${n} spot channel) + lembar info PDF di ${dir}`, `Saved the PSD (${n} spot channels) + info sheet PDF in ${dir}`)
+    return L(`Tersimpan ${n} film + simulasi + lembar info (PDF & teks) di ${dir}`, `Saved ${n} films + simulation + info sheet (PDF & text) in ${dir}`)
+  }
   const exportFilms = async () => {
     if (!canExport || !res?.sablon) return
     const base = (img?.name || 'desain').replace(/\.[^.]+$/, '')
-    const p = await save({ defaultPath: `${base}_sablon_${res.films.length}film.png`, filters: [{ name: 'PNG', extensions: ['png'] }] })
+    const [fname, ext] = FORMAT_EXT[s.sepFormat] || FORMAT_EXT.zip
+    const p = await save({ defaultPath: `${base}_sablon_${res.films.length}film.${ext}`, filters: [{ name: fname, extensions: [ext] }] })
     if (!p) return
     try {
-      const files = await invoke('sep_export', { path: p, names: filmNames(), marginMm: Number(s.sepMargin) || 0 })
-      const dir = files[0].replace(/[\\/][^\\/]*$/, '')
-      flash(L(`Tersimpan ${files.length - 2} film + hasil simulasi + urutan cetak di ${dir}`, `Saved ${files.length - 2} films + simulated print + print order in ${dir}`))
+      const files = await invoke('sep_export', { path: p, names: filmNames(), marginMm: Number(s.sepMargin) || 0, out: filmOut() })
+      flash(savedText(files))
     } catch (e) {
       setErr(String(e))
     }
@@ -976,7 +1006,7 @@ export default function App() {
         const r = await invoke('sep_batch_one', { path: files[i], job: js, sep, fitCm })
         const base = name.replace(/\.[^.]+$/, '')
         const out = `${dir}${slash}${base}_${r.width_cm.toFixed(0)}x${r.height_cm.toFixed(0)}cm_sablon_${r.films.length}film.png`
-        const w = await invoke('sep_export', { path: out, names: r.films.map(filmLabel), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true })
+        const w = await invoke('sep_export', { path: out, names: r.films.map(filmLabel), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true, out: filmOut(name) })
         ok++
         it = { i, n, name, state: 'ok', frac: 1, msg: w[0], films: r.films.length }
       } catch (e) {
@@ -2083,10 +2113,49 @@ export default function App() {
       <Row label={L('Lindungi teks', 'Protect text')} hint={L('Tulisan dicetak dengan satu tinta terdekat, padat (tanpa titik), supaya tajam.', 'Lettering prints in the nearest single ink, solid (no dots), so it stays sharp.')}>
         <input type="checkbox" checked={!!s.protectText} onChange={(e) => set({ protectText: e.target.checked })} />
       </Row>
+      <h4 className="subhead">{L('Output film', 'Film output')}</h4>
+      <Row label={L('Format', 'Format')} hint={L('ZIP: satu file berisi film PNG per tinta, hasil simulasi dan lembar info (PDF + teks). PNG: file-file yang sama, terpisah di folder. PDF: satu file, halaman 1 lembar info, lalu satu halaman per film di ukuran asli (siap cetak film). PSD: satu file Photoshop dengan spot channel per film (nama dan warna tinta), plus lembar info PDF.', 'ZIP: one file with a PNG film per ink, the simulated print and the info sheet (PDF + text). PNG: the same files, separate in the folder. PDF: one file, page 1 the info sheet, then one page per film at real size (ready for film printing). PSD: one Photoshop file with a spot channel per film (ink name and colour), plus the info sheet PDF.')}>
+        <Seg value={s.sepFormat} onChange={(v) => set({ sepFormat: v })} options={[['zip', 'ZIP'], ['png', 'PNG'], ['pdf', 'PDF'], ['psd', 'PSD']]} />
+      </Row>
+      <Row label={L('Tanda register', 'Registration')} hint={L('Posisi tanda register di tepi setiap film (tengah atas, bawah, kiri, kanan) dan tanda sudut di keempat pojok desain. Posisinya sama di semua film, jadi film bisa disamakan di meja lampu dan di mesin.', 'Where the registration marks go on the border of every film (middle of the top, bottom, left, right) and corner marks at the four corners of the design. They are in the same place on every film, so the films line up on a light table and on press.')}>
+        <div className="sizes regsides">
+          {[['regTop', L('Atas', 'Top')], ['regBottom', L('Bawah', 'Bottom')], ['regLeft', L('Kiri', 'Left')], ['regRight', L('Kanan', 'Right')], ['regCorners', L('Sudut', 'Corners')]].map(([k, l]) => (
+            <button key={k} type="button" className={s[k] ? 'chip on' : 'chip'} aria-pressed={!!s[k]} onClick={() => set({ [k]: !s[k] })}>{l}</button>
+          ))}
+        </div>
+      </Row>
+      {(s.regTop || s.regBottom || s.regLeft || s.regRight) && (
+        <>
+          <Row label={L('Bentuk', 'Symbol')}>
+            <div className="seg regshapes">
+              {Object.keys(REG_SHAPES).map((k) => (
+                <button key={k} type="button" className={s.regShape === k ? 'on' : ''} onClick={() => set({ regShape: k })} title={{ lingkaran: L('Lingkaran + silang', 'Cross in a circle'), silang: L('Silang', 'Cross'), target: L('Target (2 lingkaran)', 'Target (2 circles)'), kotak: L('Kotak + silang', 'Cross in a square'), berlian: L('Berlian + silang', 'Cross in a diamond') }[k]}>
+                  <RegIcon shape={k} />
+                </button>
+              ))}
+            </div>
+          </Row>
+          <Row label={L('Ukuran tanda', 'Mark size')} hint={L('Lebar seluruh tanda dan tebal garisnya. Garis 0,25 mm umum dipakai; pertebal bila tanda susah terlihat di film atau screen.', 'The overall width of a mark and its line thickness. A 0.25 mm line is common; make it thicker when the marks are hard to see on the film or screen.')}>
+            <NumField className="short" value={s.regSize} min={3} max={30} step={1} digits={1} onCommit={(v) => set({ regSize: v })} />
+            <span className="small">mm · {L('garis', 'line')}</span>
+            <NumField className="short" value={s.regLine} min={0.05} max={2} step={0.05} digits={2} onCommit={(v) => set({ regLine: Math.min(v, Number(s.regSize) / 4) })} />
+            <span className="small">mm</span>
+          </Row>
+        </>
+      )}
       <Row label={L('Tepi film', 'Film border')} hint={L('Ruang di sekeliling desain pada setiap film, berisi tanda registrasi dan nama film.', 'Space around the design on every film, with registration marks and the film name.')}>
         <NumField className="short" value={s.sepMargin} min={0} max={50} step={1} digits={0} onCommit={(v) => set({ sepMargin: v })} />
         <span className="small"> mm</span>
       </Row>
+      {(() => {
+        const need = Math.ceil(marksMinMargin(toMarks(s)) * 10) / 10
+        return Number(s.sepMargin) < need ? (
+          <p className="small warnline">
+            {L(`Tepi ${s.sepMargin} mm terlalu kecil untuk tanda register ini (minimal ${fmt(need)} mm).`, `A ${s.sepMargin} mm border is too small for these marks (at least ${fmt(need)} mm).`)}{' '}
+            <button type="button" className="link" onClick={() => set({ sepMargin: Math.ceil(need) })}>{L(`Pakai ${Math.ceil(need)} mm`, `Use ${Math.ceil(need)} mm`)}</button>
+          </p>
+        ) : null
+      })()}
     </>
   )
   const sectionTekstur = <TextureLayers layers={s.distress || []} onChange={(d) => set({ distress: d })} />
@@ -2104,7 +2173,7 @@ export default function App() {
       <div className="scroll">{sectionBody}</div>
       <footer className="foot">
         {alerts}
-        <button className="btn primary wide big" disabled={!canExport} onClick={exportPng} type="button" title={sablon ? L('Simpan film per tinta + simulasi + urutan cetak (Ctrl E)', 'Save the films per ink + simulation + print order (Ctrl E)') : L('Simpan PNG siap cetak (Ctrl E)', 'Save the print-ready PNG (Ctrl E)')}>
+        <button className="btn primary wide big" disabled={!canExport} onClick={exportPng} type="button" title={sablon ? L('Simpan film per tinta + simulasi + lembar info, sesuai format di Output film (Ctrl E)', 'Save the films per ink + simulation + info sheet, in the Film output format (Ctrl E)') : L('Simpan PNG siap cetak (Ctrl E)', 'Save the print-ready PNG (Ctrl E)')}>
           <Icon name="download" size={18} /><span>{sablon ? L(`Export ${res?.films?.length || ''} film`, `Export ${res?.films?.length || ''} films`) : 'Export PNG'}</span>
         </button>
         {!sablon && <button className="link testsheet" onClick={makeTestSheet} type="button" title={L('22 × 30 cm: grid LPI × bentuk titik, tes titik/lubang minimum, chart warna', '22 × 30 cm: LPI × dot shape grid, min. dot/hole test, colour chart')}>
@@ -2425,5 +2494,19 @@ function Viewer({ img, res, mode, ov, vgen, backdrop, fetchTile, fetchOrig, crop
   return (
     <CanvasViewer ref={viewer} w={res.w} h={res.h} gen={vgen ?? res.gen} overview={{ source: ov.source, result: ov.result, text: ov.text }} fetchTile={fetchTile}
       mode={mode === 'latar' ? 'asli' : mode} backdrop={backdrop} onView={onView} brush={brush} hatch={hatch} />
+  )
+}
+
+/** a registration mark symbol, 18 px */
+function RegIcon({ shape }) {
+  const c = 9
+  return (
+    <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+      <path d={`M${c} 1V17M1 ${c}H17`} />
+      {(shape === 'lingkaran' || shape === 'target') && <circle cx={c} cy={c} r="6" />}
+      {shape === 'target' && <circle cx={c} cy={c} r="3.3" />}
+      {shape === 'kotak' && <rect x="3.4" y="3.4" width="11.2" height="11.2" />}
+      {shape === 'berlian' && <path d={`M${c} 2.2L15.8 ${c}L${c} 15.8L2.2 ${c}Z`} />}
+    </svg>
   )
 }

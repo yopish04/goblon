@@ -31,6 +31,7 @@ wgpu = { version = "30", optional = true, default-features = false, features = [
 pollster = { version = "1", optional = true }
 # "Lindungi teks": text detector (ONNX) in pure Rust
 tract-onnx = "0.23"
+flate2 = "1"
 
 [features]
 default = ["gpu"]

@@ -2373,52 +2373,9 @@ fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h
 // ---------------------------------------------------------------- film output
 
 /// one film as a grayscale PNG: black where the ink prints, white elsewhere, with a
-/// `margin_mm` border holding registration marks (top, bottom, left, right) and the
-/// label (film number and ink) at the top left
+/// `margin_mm` border holding the default registration marks (top, bottom, left, right)
+/// and the label (film number and ink) at the top left. See `filmout` for other marks
+/// and formats
 pub fn save_film(film: &Film, dpi: f64, margin_mm: f64, label_text: &str, path: &std::path::Path) -> anyhow::Result<()> {
-    let (w, h) = (film.bits.w, film.bits.h);
-    let pad = (margin_mm.max(0.0) / 25.4 * dpi).round() as usize;
-    let (fw, fh) = (w + 2 * pad, h + 2 * pad);
-    // marks: a cross in a circle, 8 mm across, line 0.25 mm, centred in the margin
-    let rr = ((4.0 / 25.4 * dpi) as usize).max(4);
-    let lw = ((0.25 / 25.4 * dpi).round() as usize).max(1);
-    let marks: Vec<(usize, usize)> = if pad >= rr + 2 {
-        vec![(fw / 2, pad / 2), (fw / 2, fh - pad / 2 - 1), (pad / 2, fh / 2), (fw - pad / 2 - 1, fh / 2)]
-    } else {
-        Vec::new()
-    };
-    let scale = ((dpi / 100.0).round() as usize).max(2);
-    let label: Vec<[u8; 7]> = label_text.chars().map(crate::testsheet::glyph).collect();
-    let (lx, ly) = (pad.max(4) / 4 + 2, pad.saturating_sub(7 * scale) / 2);
-    let is_mark = |x: usize, y: usize| {
-        marks.iter().any(|&(cx, cy)| {
-            let (dx, dy) = (x as i64 - cx as i64, y as i64 - cy as i64);
-            let d = ((dx * dx + dy * dy) as f64).sqrt();
-            (d - rr as f64).abs() <= lw as f64 / 2.0 + 0.5 || (dx.unsigned_abs() as usize <= lw / 2 && dy.unsigned_abs() as usize <= rr + rr / 3) || (dy.unsigned_abs() as usize <= lw / 2 && dx.unsigned_abs() as usize <= rr + rr / 3)
-        })
-    };
-    let is_label = |x: usize, y: usize| {
-        if pad < 7 * scale + 2 || y < ly || y >= ly + 7 * scale || x < lx {
-            return false;
-        }
-        let (gx, gy) = ((x - lx) / scale, (y - ly) / scale);
-        let (ci, cx) = (gx / 6, gx % 6);
-        ci < label.len() && cx < 5 && label[ci][gy] & (1 << (4 - cx)) != 0
-    };
-    crate::io::write_png_gray_rows(fw, fh, dpi, path, |y0, y1| {
-        let mut out = vec![255u8; (y1 - y0) * fw];
-        for y in y0..y1 {
-            for x in 0..fw {
-                let ink = if x >= pad && y >= pad && x < pad + w && y < pad + h {
-                    film.bits.get((y - pad) * w + (x - pad))
-                } else {
-                    is_mark(x, y) || is_label(x, y)
-                };
-                if ink {
-                    out[(y - y0) * fw + x] = 0;
-                }
-            }
-        }
-        Ok(out)
-    })
+    crate::filmout::Sheet::new(film, dpi, margin_mm, &crate::filmout::Marks::default(), label_text).save_png(dpi, path)
 }

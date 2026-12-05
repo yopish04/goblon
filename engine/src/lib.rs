@@ -7,6 +7,7 @@ pub mod bg;
 pub mod distress;
 pub mod dtf;
 pub mod erase;
+pub mod filmout;
 pub mod filters;
 pub mod gang;
 pub mod io;

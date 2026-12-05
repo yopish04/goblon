@@ -28,6 +28,10 @@ macro_rules! tr {
     ($id:literal, $en:literal $(, $a:expr)* $(,)?) => {
         if en() { format!($en $(, $a)*) } else { format!($id $(, $a)*) }
     };
+    // two ready strings (e.g. format! with named arguments)
+    ($id:expr, $en:expr $(,)?) => {
+        if en() { String::from($en) } else { String::from($id) }
+    };
 }
 
 #[tauri::command]
@@ -890,10 +894,15 @@ struct BatchDone {
 
 /// `{dir}/{name}.png`, or `{name}-2.png`, `-3`... when that file exists already
 fn free_path(dir: &std::path::Path, name: &str) -> PathBuf {
-    let mut p = dir.join(format!("{name}.png"));
+    free_path_ext(dir, name, "png")
+}
+
+/// `free_path` with another extension
+fn free_path_ext(dir: &std::path::Path, name: &str, ext: &str) -> PathBuf {
+    let mut p = dir.join(format!("{name}.{ext}"));
     let mut k = 2;
     while p.exists() {
-        p = dir.join(format!("{name}-{k}.png"));
+        p = dir.join(format!("{name}-{k}.{ext}"));
         k += 1;
     }
     p
@@ -1416,6 +1425,7 @@ fn ai_cancel() {
 
 
 // ---------------------------------------------------------------- sablon (screen printing)
+use studiozea_engine::filmout;
 use studiozea_engine::sablon;
 
 /// largest print separated at once (all films and the simulated print stay in memory).
@@ -1771,12 +1781,60 @@ fn safe_name(s: &str) -> String {
     t.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-").chars().take(40).collect()
 }
 
-/// write the separation: `path` = the simulated print (PNG), next to it one film per
-/// ink (`{stem}_{nn}_{name}.png`, black on white with registration marks in a
-/// `margin_mm` border) and the print order (`{stem}_urutan-cetak.txt`). `names` = the
-/// ink names in the user's language, film order.
+/// how the films are saved
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FilmFormat {
+    /// separate files: the simulated print, one PNG per film, the info page (PDF + text)
+    #[default]
+    Png,
+    /// the same files in one ZIP
+    Zip,
+    /// one PDF: the info page, then one page per film at its real size
+    Pdf,
+    /// one PSD with a spot channel per film, and the info page (PDF)
+    Psd,
+}
+
+impl FilmFormat {
+    fn ext(self) -> &'static str {
+        match self {
+            FilmFormat::Png => "png",
+            FilmFormat::Zip => "zip",
+            FilmFormat::Pdf => "pdf",
+            FilmFormat::Psd => "psd",
+        }
+    }
+}
+
+/// what the app knows about the job for the info page (in the user's language)
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct FilmNotes {
+    /// the design's file name
+    design: String,
+    /// date and time of the export
+    date: String,
+    /// more key / value lines (shirt, mode, ink catalogue ...)
+    extra: Vec<(String, String)>,
+}
+
+/// the film output options of sep_export
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct FilmOut {
+    format: FilmFormat,
+    marks: filmout::Marks,
+    notes: FilmNotes,
+}
+
+/// write the separation: the films with registration marks in a `margin_mm` border, the
+/// simulated print and an info page (inks, sizes, print order, notes), as separate PNG
+/// files, one ZIP, one PDF or one PSD (`out.format`) at `path` (its extension follows the
+/// format). `names` = the ink names in the user's language, film order. Returns the
+/// files written.
 #[tauri::command]
-async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Option<u32>, unique: Option<bool>, state: State<'_>) -> Result<Vec<String>, String> {
+async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Option<u32>, unique: Option<bool>, out: Option<FilmOut>, state: State<'_>) -> Result<Vec<String>, String> {
     let sj = sep_job(&state)?;
     if gen.is_some_and(|g| g != sj.gen) {
         return Err(tr!("Separasi sudah diganti, ulangi", "The separation was replaced, try again"));
@@ -1784,52 +1842,295 @@ async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Optio
     if !(margin_mm.is_finite() && (0.0..=50.0).contains(&margin_mm)) {
         return Err(tr!("Margin film harus 0 sampai 50 mm", "Film margin must be 0–50 mm"));
     }
-    tauri::async_runtime::spawn_blocking(move || write_sep(&sj, path, &names, margin_mm, unique == Some(true)))
+    let out = out.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || write_sep(&sj, path, &names, margin_mm, unique == Some(true), &out))
         .await
         .map_err(|e| e.to_string())?
 }
 
-/// sep_export without the app: write separation `sj` (see there)
-fn write_sep(sj: &SepJob, path: String, names: &[String], margin_mm: f64, unique: bool) -> Result<Vec<String>, String> {
-    let out = PathBuf::from(if path.to_lowercase().ends_with(".png") { path } else { format!("{path}.png") });
-    // batch: never overwrite (name-2.png, name-3.png ...)
-    let out = match (unique, out.parent(), out.file_stem()) {
-        (true, Some(dir), Some(stem)) => free_path(dir, &stem.to_string_lossy()),
-        _ => out,
+/// the registration marks in words
+fn marks_text(m: &filmout::Marks) -> String {
+    use filmout::MarkShape::*;
+    let shape = match m.shape {
+        CrossCircle => tr!("lingkaran + silang", "cross in a circle"),
+        Cross => tr!("silang", "cross"),
+        Target => tr!("target (2 lingkaran)", "target (2 circles)"),
+        Square => tr!("kotak + silang", "cross in a square"),
+        Diamond => tr!("berlian + silang", "cross in a diamond"),
     };
-    let stem = out.with_extension("");
-    let mut written = Vec::new();
-    let (w, h) = (sj.plan.w, sj.plan.h);
-    io::write_png_rows(w, h, sj.dpi, &out, |y0, y1| Ok(sj.preview.px[y0 * w * 4..y1 * w * 4].to_vec()))
-        .map_err(|e| tr!("Gagal menyimpan: {}", "Cannot save: {}", e))?;
-    written.push(out.to_string_lossy().into_owned());
-    let mut order = format!(
-        "{}\r\n{} × {} cm @ {:.0} DPI · film {:.0} LPI {:.1}°\r\n\r\n",
-        tr!("Urutan cetak (sablon)", "Print order (screen printing)"),
-        fmt_cm(w as f64 / sj.dpi * 2.54),
-        fmt_cm(h as f64 / sj.dpi * 2.54),
-        sj.dpi,
-        sj.lpi,
-        sj.angle
-    );
-    for (i, film) in sj.films.iter().enumerate() {
-        let name = names.get(i).cloned().unwrap_or_else(|| format!("{:?}", film.role));
-        let hex = format!("{:02X}{:02X}{:02X}", film.ink.rgb[0], film.ink.rgb[1], film.ink.rgb[2]);
-        let p = PathBuf::from(format!("{}_{:02}_{}.png", stem.display(), i + 1, safe_name(&name)));
-        let label: String = format!("{} {} #{hex}", i + 1, name).chars().filter(|c| c.is_ascii()).collect();
-        sablon::save_film(film, sj.dpi, margin_mm, &label, &p).map_err(|e| tr!("Gagal menyimpan film: {}", "Cannot save the film: {}", e))?;
-        let screen = match film.angle {
-        Some(a) if film.inverted => format!(" · {a:.1}° {}", tr!("titik dibalik", "inverted dots")),
-        Some(a) => format!(" · {a:.1}°"),
-        None => String::new(),
-        };
-        order.push_str(&format!("{:2}. {name} #{hex} ({:.0} %){screen}\r\n", i + 1, film.bits.coverage() * 100.0));
-        written.push(p.to_string_lossy().into_owned());
+    let mut at = Vec::new();
+    for (on, id, en_word) in [(m.top, "atas", "top"), (m.bottom, "bawah", "bottom"), (m.left, "kiri", "left"), (m.right, "kanan", "right")] {
+        if on {
+            at.push(if en() { en_word } else { id });
+        }
     }
-    let txt = PathBuf::from(format!("{}_urutan-cetak.txt", stem.display()));
-    std::fs::write(&txt, order).map_err(|e| e.to_string())?;
-    written.push(txt.to_string_lossy().into_owned());
-    Ok(written)
+    let mut parts = Vec::new();
+    if !at.is_empty() {
+        parts.push(format!("{shape} {} mm, {} {} mm · {}", fmt_num(m.size_mm, 1), tr!("garis", "line"), fmt_num(m.line_mm, 2), at.join(", ")));
+    }
+    if m.corners {
+        parts.push(tr!("tanda sudut", "corner marks"));
+    }
+    if parts.is_empty() {
+        tr!("tidak ada", "none")
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// `v` with up to `d` decimals, the user's decimal mark
+fn fmt_num(v: f64, d: usize) -> String {
+    let s = format!("{v:.d$}");
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+    if en() {
+        s
+    } else {
+        s.replace('.', ",")
+    }
+}
+
+/// the info page of a separation
+fn film_info(sj: &SepJob, names: &[String], margin_mm: f64, out: &FilmOut, file: &str) -> filmout::InfoSheet {
+    let (w, h) = (sj.plan.w, sj.plan.h);
+    let cm = |px: usize| px as f64 / sj.dpi * 2.54;
+    let n = sj.films.len();
+    let screened = sj.films.iter().any(|f| f.angle.is_some());
+    let mut meta = vec![
+        (tr!("Ukuran desain", "Design size"), format!("{} × {} cm", fmt_cm(cm(w)), fmt_cm(cm(h)))),
+        (
+            tr!("Ukuran film", "Film size"),
+            format!("{} × {} cm ({} {} mm)", fmt_cm(cm(w) + margin_mm / 5.0), fmt_cm(cm(h) + margin_mm / 5.0), tr!("tepi", "border"), fmt_num(margin_mm, 1)),
+        ),
+        (tr!("Resolusi", "Resolution"), format!("{:.0} DPI", sj.dpi)),
+        (tr!("Film", "Films"), format!("{n} {}", tr!("film / screen", "films / screens"))),
+    ];
+    if screened {
+        meta.push((tr!("Halftone", "Halftone"), format!("{:.0} LPI · {}°", sj.lpi, fmt_num(sj.angle, 1))));
+        let mesh = (sj.lpi * 4.0).round();
+        meta.push((tr!("Mesh (saran)", "Mesh (guide)"), tr!("min. {} mesh/inch (± {}T)", "at least {} mesh/inch (about {}T)", mesh, (mesh / 2.54).round())));
+    }
+    meta.push((tr!("Tanda register", "Registration"), marks_text(&out.marks)));
+    meta.extend(out.notes.extra.iter().cloned());
+    let rows = sj
+        .films
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let name = names.get(i).cloned().unwrap_or_else(|| format!("{:?}", f.role));
+            let role = match f.role {
+                sablon::Role::Underbase => format!(" · {}", tr!("underbase", "underbase")),
+                sablon::Role::Highlight => format!(" · {}", tr!("highlight", "highlight")),
+                sablon::Role::Spot => format!(" · {}", tr!("spot", "spot")),
+                sablon::Role::Ink => String::new(),
+            };
+            let dots = match f.angle {
+                Some(a) if f.inverted => format!("{}° · {}", fmt_num(a, 1), tr!("titik dibalik", "inverted dots")),
+                Some(a) => format!("{}° · {:.0} LPI", fmt_num(a, 1), sj.lpi),
+                None => tr!("padat (tanpa titik)", "solid (no dots)"),
+            };
+            filmout::InfoRow {
+                swatch: Some(f.ink.rgb),
+                cells: vec![
+                    (i + 1).to_string(),
+                    format!("{name}{role}"),
+                    format!("#{:02X}{:02X}{:02X}", f.ink.rgb[0], f.ink.rgb[1], f.ink.rgb[2]),
+                    format!("{:.0} %", f.bits.coverage() * 100.0),
+                    dots,
+                ],
+            }
+        })
+        .collect();
+    let mut notes = vec![tr!(
+        format!("Urutan cetak dari atas ke bawah: film 1 dicetak pertama, film {n} terakhir."),
+        format!("Print from top to bottom: film 1 first, film {n} last.")
+    )];
+    if sj.films.first().is_some_and(|f| f.role == sablon::Role::Underbase) {
+        notes.push(tr!("Underbase putih (film 1) biasanya di-flash (dikeringkan sebentar) sebelum warna di atasnya.", "The white underbase (film 1) is usually flashed before the colours on top of it."));
+    }
+    notes.push(tr!("Cetak film pada ukuran 100 % (tanpa skala), hitam pekat di film transparan.", "Print the films at 100 % (no scaling), solid black on clear film."));
+    if out.marks.top || out.marks.bottom || out.marks.left || out.marks.right || out.marks.corners {
+        notes.push(tr!(
+            "Tanda register ada di posisi yang sama di setiap film: tumpuk film di meja lampu, samakan tandanya, lalu tempel ke screen.",
+            "The registration marks are in the same place on every film: stack the films on a light table, line up the marks, then tape them to the screens."
+        ));
+    }
+    if screened {
+        notes.push(tr!("Mesh: kira-kira minimal 4 × LPI supaya titik halftone tidak hilang di screen.", "Mesh: roughly at least 4 × the LPI so the halftone dots hold on the screen."));
+    }
+    notes.push(tr!("Cakupan = bagian desain yang kena tinta itu (perkiraan pemakaian tinta).", "Coverage = the part of the design that ink covers (a guide to ink use)."));
+    let mut lines = Vec::new();
+    let head: Vec<&str> = [out.notes.design.as_str(), out.notes.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+    if !head.is_empty() {
+        lines.push(head.join(" · "));
+    }
+    filmout::InfoSheet {
+        title: tr!("Lembar info film sablon", "Screen print film sheet"),
+        lines,
+        meta,
+        columns: vec![
+            ("#".into(), 24.0),
+            (tr!("Tinta", "Ink"), 240.0),
+            ("Hex".into(), 66.0),
+            (tr!("Cakupan", "Coverage"), 60.0),
+            (tr!("Titik / sudut", "Dots / angle"), 125.0),
+        ],
+        rows,
+        notes_title: tr!("Catatan", "Notes"),
+        notes,
+        footer: format!("StudioZea {} · {file}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// the info page as text (Windows line ends)
+fn info_text(info: &filmout::InfoSheet) -> String {
+    let mut t = format!("{}\r\n", info.title);
+    for l in &info.lines {
+        t.push_str(&format!("{l}\r\n"));
+    }
+    t.push_str("\r\n");
+    for (k, v) in &info.meta {
+        t.push_str(&format!("{k}: {v}\r\n"));
+    }
+    t.push_str("\r\n");
+    for r in &info.rows {
+        t.push_str(&format!("{:>2}. {}  {}  ({})  {}\r\n", r.cells[0], r.cells[1], r.cells[2], r.cells[3], r.cells[4]));
+    }
+    t.push_str(&format!("\r\n{}\r\n", info.notes_title));
+    for nt in &info.notes {
+        t.push_str(&format!("- {nt}\r\n"));
+    }
+    t
+}
+
+/// sep_export without the app: write separation `sj` (see there)
+fn write_sep(sj: &SepJob, path: String, names: &[String], margin_mm: f64, unique: bool, out: &FilmOut) -> Result<Vec<String>, String> {
+    out.marks.validate().map_err(|_| tr!("Ukuran tanda register 3–30 mm, garis 0,05–2 mm (paling tebal ¼ ukuran)", "Registration marks 3–30 mm, line 0.05–2 mm (at most ¼ of the size)"))?;
+    let need = out.marks.min_margin_mm();
+    if margin_mm + 1e-9 < need {
+        return Err(tr!(
+            format!("Tepi film {} mm terlalu kecil untuk tanda register ini: minimal {} mm (atau kecilkan tandanya)", fmt_num(margin_mm, 1), fmt_num(need.ceil(), 0)),
+            format!("A {} mm film border is too small for these registration marks: at least {} mm (or make the marks smaller)", fmt_num(margin_mm, 1), fmt_num(need.ceil(), 0))
+        ));
+    }
+    let fmt = out.format;
+    let ext = fmt.ext();
+    // the chosen name without a known extension, then the format's
+    let base = {
+        let l = path.to_lowercase();
+        match [".png", ".zip", ".pdf", ".psd"].iter().find(|e| l.ends_with(*e)) {
+            Some(e) => path[..path.len() - e.len()].to_string(),
+            None => path,
+        }
+    };
+    let main = PathBuf::from(format!("{base}.{ext}"));
+    // batch: never overwrite (name-2.png, name-3.png ...)
+    let main = match (unique, main.parent(), main.file_stem()) {
+        (true, Some(dir), Some(stem)) => free_path_ext(dir, &stem.to_string_lossy(), ext),
+        _ => main,
+    };
+    let file_name = main.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = main.with_extension("");
+    let stem_name = stem.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let info = film_info(sj, names, margin_mm, out, &file_name);
+    let (w, h) = (sj.plan.w, sj.plan.h);
+    let n = sj.films.len();
+    let sheets: Vec<filmout::Sheet> = sj
+        .films
+        .iter()
+        .enumerate()
+        .map(|(i, film)| {
+            let name = names.get(i).cloned().unwrap_or_else(|| format!("{:?}", film.role));
+            let hex = format!("{:02X}{:02X}{:02X}", film.ink.rgb[0], film.ink.rgb[1], film.ink.rgb[2]);
+            let dots = match film.angle {
+                Some(a) => format!(" {:.0} LPI {}°", sj.lpi, fmt_num(a, 1).replace(',', ".")),
+                None => String::new(),
+            };
+            let label: String = format!("{}/{n} {} #{hex}{dots}", i + 1, name).chars().filter(|c| c.is_ascii() || *c == '°').collect();
+            filmout::Sheet::new(film, sj.dpi, margin_mm, &out.marks, &label)
+        })
+        .collect();
+    let preview = || filmout::Preview { rgba: &sj.preview.px, w, h, bg: sj.shirt.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8) };
+    let save_err = |e: anyhow::Error| tr!(format!("Gagal menyimpan: {e}"), format!("Cannot save: {e}"));
+    let film_file = |i: usize| format!("{stem_name}_{:02}_{}.png", i + 1, safe_name(names.get(i).map_or("film", |s| s.as_str())));
+    // the separate files (PNG and ZIP) into `dir`
+    let write_files = |dir: &std::path::Path| -> Result<Vec<PathBuf>, String> {
+        let mut written = Vec::new();
+        let sim = dir.join(format!("{stem_name}.png"));
+        io::write_png_rows(w, h, sj.dpi, &sim, |y0, y1| Ok(sj.preview.px[y0 * w * 4..y1 * w * 4].to_vec())).map_err(save_err)?;
+        written.push(sim);
+        for (i, s) in sheets.iter().enumerate() {
+            let p = dir.join(film_file(i));
+            s.save_png(sj.dpi, &p).map_err(|e| tr!(format!("Gagal menyimpan film: {e}"), format!("Cannot save the film: {e}")))?;
+            written.push(p);
+        }
+        let pdf = dir.join(format!("{stem_name}_info.pdf"));
+        filmout::write_pdf(&pdf, &info, Some(preview()), &[], sj.dpi).map_err(save_err)?;
+        written.push(pdf);
+        let txt = dir.join(format!("{stem_name}_info.txt"));
+        std::fs::write(&txt, info_text(&info)).map_err(|e| e.to_string())?;
+        written.push(txt);
+        Ok(written)
+    };
+    let dir = main.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let written: Vec<PathBuf> = match fmt {
+        FilmFormat::Png => write_files(&dir)?,
+        FilmFormat::Zip => {
+            let tmp = std::env::temp_dir().join(format!("studiozea-zip-{}-{}", std::process::id(), GEN.load(Ordering::Relaxed)));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+            let r = write_files(&tmp).and_then(|files| zip_files(&main, &files).map_err(save_err));
+            let _ = std::fs::remove_dir_all(&tmp);
+            r?;
+            vec![main.clone()]
+        }
+        FilmFormat::Pdf => {
+            filmout::write_pdf(&main, &info, Some(preview()), &sheets, sj.dpi).map_err(save_err)?;
+            vec![main.clone()]
+        }
+        FilmFormat::Psd => {
+            let spots: Vec<filmout::SpotChannel> = sj
+                .films
+                .iter()
+                .enumerate()
+                .map(|(i, f)| filmout::SpotChannel { name: format!("{} {}", i + 1, names.get(i).cloned().unwrap_or_default()), rgb: f.ink.rgb, solidity: f.ink.opacity })
+                .collect();
+            filmout::write_psd(&main, &sheets, &spots, preview().bg, sj.dpi).map_err(|e| {
+                if e.to_string().contains("30000") {
+                    tr!("PSD paling besar 30000 piksel per sisi: pilih PDF atau PNG, atau kecilkan DPI", "PSD is at most 30000 pixels a side: choose PDF or PNG, or lower the DPI")
+                } else {
+                    save_err(e)
+                }
+            })?;
+            let pdf = dir.join(format!("{stem_name}_info.pdf"));
+            filmout::write_pdf(&pdf, &info, Some(preview()), &[], sj.dpi).map_err(save_err)?;
+            vec![main.clone(), pdf]
+        }
+    };
+    Ok(written.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
+}
+
+/// `files` into the ZIP `path` (stored: PNG and PDF are compressed already)
+fn zip_files(path: &std::path::Path, files: &[PathBuf]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let r = (|| -> anyhow::Result<()> {
+        let mut z = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&part)?));
+        let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+        for f in files {
+            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            z.start_file(name, opt)?;
+            std::io::copy(&mut std::fs::File::open(f)?, &mut z)?;
+        }
+        z.finish()?.flush()?;
+        std::fs::rename(&part, path)?;
+        Ok(())
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r
 }
 
 fn fmt_cm(v: f64) -> String {
@@ -2607,8 +2908,9 @@ mod tests {
             let names: Vec<String> = (0..infos.len()).map(|i| format!("tinta {}", i + 1)).collect();
             let stem = name.split('.').next().unwrap();
             let p = out.join(format!("{stem}_sablon.png")).to_string_lossy().into_owned();
-            let written = write_sep(&sj, p.clone(), &names, 5.0, true).unwrap();
-            assert_eq!(written.len(), infos.len() + 2, "{name}: print + films + order");
+            let png = FilmOut::default();
+            let written = write_sep(&sj, p.clone(), &names, 12.0, true, &png).unwrap();
+            assert_eq!(written.len(), infos.len() + 3, "{name}: print + films + info PDF + info text");
             for f in &written {
                 assert!(std::fs::metadata(f).unwrap().len() > 0, "{f}");
             }
@@ -2616,9 +2918,44 @@ mod tests {
             println!("{name}: {:.1} x {:.1} cm, {} films, delta E {delta_e:.2}", cm.0, cm.1, infos.len());
             // the same name again: a second set next to it, nothing overwritten
             if name == "logo.png" {
-                let again = write_sep(&sj, p, &names, 5.0, true).unwrap();
+                let again = write_sep(&sj, p.clone(), &names, 12.0, true, &png).unwrap();
                 assert!(again[0].ends_with("logo_sablon-2.png"), "{}", again[0]);
                 assert!(written.iter().all(|f| !again.contains(f)));
+                // marks too big for the border: refused, with the border needed
+                let big = FilmOut { marks: filmout::Marks { size_mm: 20.0, ..Default::default() }, ..Default::default() };
+                let Err(e) = write_sep(&sj, p.clone(), &names, 12.0, true, &big) else { panic!("marks larger than the border") };
+                assert!(e.contains("22"), "{e}");
+            }
+            // the other formats: one ZIP (all the files), one PDF, one PSD + info PDF
+            let notes = FilmNotes { design: name.into(), date: "05-12-2026 10:00".into(), extra: vec![("Kaos".into(), "Hitam #1A1A1A".into())] };
+            for (format, files) in [(FilmFormat::Zip, 1), (FilmFormat::Pdf, 1), (FilmFormat::Psd, 2)] {
+                let marks = filmout::Marks { left: false, right: false, corners: true, shape: filmout::MarkShape::Target, ..Default::default() };
+                let o = FilmOut { format, marks, notes: notes.clone() };
+                let w = write_sep(&sj, p.clone(), &names, 12.0, true, &o).unwrap();
+                assert_eq!(w.len(), files, "{name} {format:?}");
+                assert!(w[0].ends_with(&format!(".{}", format.ext())), "{}", w[0]);
+                let b = std::fs::read(&w[0]).unwrap();
+                match format {
+                    FilmFormat::Zip => {
+                        let z = zip::ZipArchive::new(std::io::Cursor::new(&b)).unwrap();
+                        assert_eq!(z.len(), infos.len() + 3, "{name}: zip entries");
+                        let names_in: Vec<&str> = z.file_names().collect();
+                        assert!(names_in.iter().any(|n| n.ends_with("_info.pdf")) && names_in.iter().any(|n| n.ends_with("_01_tinta-1.png")), "{names_in:?}");
+                    }
+                    FilmFormat::Pdf => assert!(b.starts_with(b"%PDF") && b.ends_with(b"%%EOF\n")),
+                    FilmFormat::Psd => assert!(b.starts_with(b"8BPS")),
+                    FilmFormat::Png => {}
+                }
+                if let Ok(keep) = std::env::var("SZ_KEEP") {
+                    for f in &w {
+                        let _ = std::fs::copy(f, PathBuf::from(&keep).join(PathBuf::from(f).file_name().unwrap()));
+                    }
+                }
+            }
+            if let Ok(keep) = std::env::var("SZ_KEEP") {
+                for f in &written {
+                    let _ = std::fs::copy(f, PathBuf::from(&keep).join(PathBuf::from(f).file_name().unwrap()));
+                }
             }
         }
         assert!(films_total >= 6);

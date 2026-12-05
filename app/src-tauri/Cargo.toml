@@ -20,6 +20,7 @@ base64 = "0.22"
 rayon = "1.10"
 anyhow = "1"
 studiozea-engine = { path = "../../engine" }
+zip = { version = "4", default-features = false }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-process = "2"
