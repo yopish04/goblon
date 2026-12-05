@@ -34,6 +34,8 @@ macro_rules! tr {
     };
 }
 
+mod license;
+
 #[tauri::command]
 fn set_lang(lang: String) {
     EN.store(lang != "id", Ordering::Relaxed);
@@ -834,6 +836,7 @@ struct Exported {
 
 #[tauri::command]
 async fn export_png(path: String, margin_mm: Option<f64>, state: State<'_>) -> Result<Exported, String> {
+    license::require_export()?;
     let margin_mm = margin_mm.unwrap_or(0.0);
     if !(margin_mm.is_finite() && (0.0..=100.0).contains(&margin_mm)) {
         return Err(tr!("Margin harus 0 sampai 100 mm", "Margin must be 0–100 mm"));
@@ -1008,6 +1011,7 @@ fn batch_export(
     ai_device: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    license::require_export()?;
     let ai_device = ai_device.unwrap_or_else(|| "otomatis".into());
     let margin_mm = margin_mm.unwrap_or(0.0);
     if ai.is_some_and(|d| !(d.is_finite() && (0.0..=1.0).contains(&d))) {
@@ -1837,6 +1841,7 @@ struct FilmOut {
 /// files written.
 #[tauri::command]
 async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Option<u32>, unique: Option<bool>, out: Option<FilmOut>, state: State<'_>) -> Result<Vec<String>, String> {
+    license::require_export()?;
     let sj = sep_job(&state)?;
     if gen.is_some_and(|g| g != sj.gen) {
         return Err(tr!("Separasi sudah diganti, ulangi", "The separation was replaced, try again"));
@@ -2333,6 +2338,7 @@ fn gang_run(items: &[GangItem], opts: &gang::Opts, pins: &[gang::Pin], dpi: f64,
 /// write the gang sheet(s) in a background thread ("gang-progress", "gang-done")
 #[tauri::command]
 fn gang_export(items: Vec<GangItem>, opts: gang::Opts, pins: Option<Vec<gang::Pin>>, dpi: f64, path: String, app: tauri::AppHandle) -> Result<(), String> {
+    license::require_export()?;
     let pins = pins.unwrap_or_default();
     if !(dpi.is_finite() && (100.0..=720.0).contains(&dpi)) {
         return Err(tr!("DPI lembar tidak valid", "Invalid sheet DPI"));
@@ -2771,6 +2777,9 @@ pub fn run() {
         .plugin(tauri_plugin_process::init());
     builder
         .setup(|app| {
+            if let Ok(d) = app.path().app_config_dir() {
+                license::init(d);
+            }
             // designs exported for the gang sheet ("Desain sekarang") only live for one run
             if let Ok(d) = app.path().app_cache_dir() {
                 let _ = std::fs::remove_dir_all(d.join("gang"));
@@ -2779,6 +2788,9 @@ pub fn run() {
         })
         .manage(Mutex::new(AppState::default()))
         .invoke_handler(tauri::generate_handler![
+            license::license_info,
+            license::license_store,
+            license::license_clear,
             open_image,
             process,
             sep_process,

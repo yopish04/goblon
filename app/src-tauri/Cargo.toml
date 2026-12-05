@@ -21,6 +21,11 @@ rayon = "1.10"
 anyhow = "1"
 studiozea-engine = { path = "../../engine" }
 zip = { version = "4", default-features = false }
+ed25519-dalek = "2"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-process = "2"

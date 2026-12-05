@@ -43,6 +43,13 @@ jobs:
       sha: ${{ steps.c.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+      # the licence server (Supabase free plan) is paused after a week without use; the
+      # daily run keeps it awake (the call reads the database)
+      - name: Licence server keep-alive
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: |
+          curl -fsS -m 30 -X POST https://oepnwjjjzmvfxfyirrpc.supabase.co/functions/v1/license -H "content-type: application/json" -d '{"action":"pubkey"}'
       - id: c
         env:
           HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}

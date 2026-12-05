@@ -12,6 +12,7 @@ import { Help, Menu, NumField, Row, Seg, Slider, fmt, unpack } from './ui.jsx'
 import Icon from './icons.jsx'
 import GangSheet from './GangSheet.jsx'
 import { UpdateBar, useUpdater } from './Updater.jsx'
+import { LicenseButton, LicenseDialog, isLicenseError, useLicense } from './License.jsx'
 import { THEMES, applyTheme, onSystemTheme } from './theme.js'
 import { L, LANGS, getLang, setLang } from './i18n.js'
 
@@ -167,7 +168,10 @@ export default function App() {
   const toastT = useRef(0)
   // a message under the panel; `act` = {label, run}: a button in it (e.g. Undo)
   const [toastAct, setToastAct] = useState(null)
+  const lic = useLicense()
   const flash = (msg, act = null) => {
+    // an export locked by the licence: a button to the licence window
+    if (!act && isLicenseError(msg)) act = { label: L('Buka Lisensi', 'Open Licence'), run: () => lic.setOpen(true) }
     clearTimeout(toastT.current)
     setToast(msg)
     setToastAct(act)
@@ -1119,6 +1123,7 @@ export default function App() {
         ))}
       </nav>
       <span className="grow" />
+      <LicenseButton lic={lic} />
       <Menu icon="gear" title={L('Pengaturan: tema, bahasa, AI', 'Settings: theme, language, AI')} align="right">
         <p className="menuhead">{L('Tampilan', 'Theme')}</p>
         <div className="menuseg">
@@ -1191,6 +1196,7 @@ export default function App() {
           {toastEl}
         </div>
         <UpdateBar u={upd} />
+        <LicenseDialog lic={lic} />
       </div>
     )
   }
@@ -1202,6 +1208,7 @@ export default function App() {
         <GangSheet s={s} set={set} items={gangItems} setItems={setGangItems} pins={gangPins} setPins={setGangPins} job={job} tabs={null} flash={flash} toast={toast} addCurrent={addCurrentToGang}
           run={gangRun} setRun={setGangRun} runErr={gangErr} setRunErr={setGangErr} addRef={gangAddRef} />
         <UpdateBar u={upd} />
+        <LicenseDialog lic={lic} />
       </div>
     )
   }
@@ -2297,6 +2304,7 @@ export default function App() {
         {tab === 'batch' ? sideBatch : sideDesain}
       </div>
       <UpdateBar u={upd} />
+      <LicenseDialog lic={lic} />
     </div>
   )
 }
