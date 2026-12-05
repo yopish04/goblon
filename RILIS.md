@@ -1,15 +1,8 @@
-Versi 0.2.2: lindungi teks lebih presisi (laso & poligon), export banyak gambar diperbaiki, katalog Unimate & Uniment.
+Versi 0.2.3: output film sablon lebih rapi: ZIP, PDF, PSD, lembar info, dan pilihan tanda register.
 
-Lindungi teks
-- Alat baru di kuas teks: Kuas, Laso dan Poligon. Laso: tahan dan tarik melingkari area. Poligon: klik sudut demi sudut, tutup dengan klik sudut pertama, klik dua kali atau Enter (Backspace mundur satu sudut, Esc batal).
-- Area "Teks" dari laso / poligon hanya melindungi hurufnya, latar di dalam garis tidak ikut.
-- Area "Bukan teks" dari laso / poligon membuang perlindungan persis sebatas garis, untuk mengecilkan area biru yang terlalu lebar.
-- "reset (n)" menghapus semua area buatan tangan; "Area dari AI: Pakai / Abaikan" bila deteksi otomatis salah.
-
-Export banyak
-- Buka atau seret beberapa gambar sekaligus: semuanya masuk ke tab Export banyak dengan grid thumbnail dan status tiap gambar.
-- Export banyak kini juga ada di mode Sablon (film per gambar, nama file tidak saling menimpa).
-
-Katalog tinta
-- Unimate diperbarui: 65 tinta (JKR, LITE, AS, Gold-Silver, PC, SPS), warna diukur dari kartu warna resmi.
-- Uniment baru: 49 pigmen (bibit warna yang dicampur ke base).
+Output film (Sablon, tab Warna > Output film)
+- Format: ZIP (film PNG + simulasi + lembar info dalam satu file), PNG terpisah, PDF (lembar info + satu halaman per film di ukuran asli, siap cetak film) atau PSD (spot channel per film dengan nama dan warna tinta, plus lembar info PDF).
+- Lembar info: gambar simulasi, ukuran desain dan film, DPI, LPI dan sudut, saran mesh, warna kaos, tabel tinta (urutan, warna, hex, cakupan, sudut titik) dan catatan cara cetak.
+- Tanda register: pilih posisi (tengah atas, bawah, kiri, kanan) dan tanda sudut di keempat pojok desain; bentuk lingkaran + silang, silang, target, kotak atau berlian; ukuran dan tebal garis dalam mm.
+- Peringatan bila tepi film terlalu kecil untuk tanda register, dengan tombol untuk memakai tepi yang cukup.
+- Label film (nomor, tinta, hex, LPI dan sudut) tidak lagi menimpa tanda register.
