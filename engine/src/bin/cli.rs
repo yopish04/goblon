@@ -78,6 +78,9 @@ struct Args {
     /// JPEG noise, two colours)
     #[arg(long)]
     latar_pintar: bool,
+    /// with "Lindungi teks": ignore the text the AI found, only the --coretan text areas
+    #[arg(long)]
+    tanpa_teks_ai: bool,
     /// off | garis | gcr
     #[arg(long, default_value = "off")]
     k: String,
@@ -390,6 +393,7 @@ fn main() -> Result<()> {
         auto_trim: a.trim,
         bg_tolerance: a.toleransi,
         bg_smart: a.latar_pintar,
+        text_ai: !a.tanpa_teks_ai,
         bg_pockets: if a.tanpa_kantong { Some(false) } else { None },
         width_cm: a.lebar_cm,
         settings,

@@ -85,8 +85,8 @@ fn bands_equal_the_full_render_and_strokes_add_or_remove_text() {
     j.width_cm = Some(11.0); // resized: the mask is resized with the print
     j.erase = vec![
         // the disc becomes "text", the first letter not
-        Stroke { mode: BrushMode::Teks, r: 60.0, pts: vec![[650.0, 470.0]], layer: None },
-        Stroke { mode: BrushMode::BukanTeks, r: 45.0, pts: vec![[110.0, 130.0]], layer: None },
+        Stroke { mode: BrushMode::Teks, r: 60.0, pts: vec![[650.0, 470.0]], layer: None, fill: false },
+        Stroke { mode: BrushMode::BukanTeks, r: 45.0, pts: vec![[110.0, 130.0]], layer: None, fill: false },
     ];
     let full = run_text(&src, &j, Some(&map));
     let prep = prepare_source_text(&src, &j, Some(&map));
@@ -164,4 +164,84 @@ fn fine_dots_keep_the_screen_finer_in_the_lettering() {
     j.settings.pattern = studiozea_engine::Pattern::Fm;
     assert_eq!(j.settings.text_fine_lpi(), None);
     assert!(!j.settings.pure_colours());
+}
+
+/// a lasso / polygon "Teks" area takes only the letters inside it (not the box the
+/// lettering sits on); "Bukan teks" as an area clears exactly its inside; without the
+/// AI areas only the hand-made ones count
+#[test]
+fn text_areas_by_lasso_take_the_letters_only() {
+    use studiozea_engine::erase::{apply_text, validate};
+    let (w, h) = (200usize, 120usize);
+    // a blue label (40..160 x 30..90) with three white "letters" (bars) on it
+    let mut rgb = vec![0.6f32; w * h * 3];
+    let alpha = vec![1f32; w * h];
+    let letter = |x: usize, y: usize| (45..55).contains(&y) || ((40..80).contains(&y) && [(60, 66), (90, 96), (120, 126)].iter().any(|&(a, b)| (a..b).contains(&x)));
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            if (40..160).contains(&x) && (30..90).contains(&y) {
+                let c = if letter(x, y) && (55..135).contains(&x) { [0.97, 0.97, 0.95] } else { [0.1, 0.2, 0.7] };
+                rgb[i..i + 3].copy_from_slice(&c);
+            }
+        }
+    }
+    // a lasso around the label, inside its edge
+    let lasso = Stroke { mode: BrushMode::Teks, r: 1.0, pts: vec![[45.0, 35.0], [155.0, 33.0], [157.0, 86.0], [100.0, 88.0], [44.0, 85.0]], layer: None, fill: true };
+    assert!(validate(std::slice::from_ref(&lasso)).is_ok());
+    let mut m = vec![0f32; w * h];
+    apply_text(&mut m, w, h, std::slice::from_ref(&lasso), &rgb, &alpha);
+    let (mut on_letter, mut letters, mut on_label) = (0, 0, 0);
+    for y in 36..84 {
+        for x in 46..154 {
+            let is_letter = letter(x, y) && (55..135).contains(&x);
+            if is_letter {
+                letters += 1;
+                on_letter += (m[y * w + x] > 0.0) as usize;
+            } else {
+                // the label: only the 1 px anti-aliased edge next to a letter may be taken
+                let near = [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
+                    let (xx, yy) = ((x as i32 + dx) as usize, (y as i32 + dy) as usize);
+                    letter(xx, yy) && (55..135).contains(&xx)
+                });
+                if !near {
+                    on_label += (m[y * w + x] > 0.0) as usize;
+                }
+            }
+        }
+    }
+    println!("letters {on_letter}/{letters}, label pixels taken {on_label}");
+    assert_eq!(on_letter, letters, "every letter pixel protected");
+    assert_eq!(on_label, 0, "the label around the letters is not");
+    // outside the lasso nothing
+    assert!(m[10 * w + 10] == 0.0 && m[60 * w + 170] == 0.0);
+    // a polygon "Bukan teks" over the middle letter clears just that
+    let off = Stroke { mode: BrushMode::BukanTeks, r: 1.0, pts: vec![[86.0, 38.0], [100.0, 38.0], [100.0, 82.0], [86.0, 82.0]], layer: None, fill: true };
+    apply_text(&mut m, w, h, std::slice::from_ref(&off), &rgb, &alpha);
+    assert_eq!(m[60 * w + 92], 0.0, "middle letter cleared");
+    assert_eq!(m[60 * w + 62], 1.0, "first letter kept");
+    assert_eq!(m[60 * w + 122], 1.0, "last letter kept");
+    // one flat colour inside the area: all of it (the user marked it)
+    let flat = Stroke { mode: BrushMode::Teks, r: 1.0, pts: vec![[2.0, 2.0], [30.0, 2.0], [30.0, 20.0], [2.0, 20.0]], layer: None, fill: true };
+    let mut m2 = vec![0f32; w * h];
+    apply_text(&mut m2, w, h, std::slice::from_ref(&flat), &rgb, &alpha);
+    assert_eq!(m2.iter().filter(|&&v| v > 0.0).count(), 28 * 18);
+    // a polygon needs 3 corners
+    assert!(validate(&[Stroke { pts: vec![[1.0, 1.0], [5.0, 5.0]], ..flat }]).is_err());
+}
+
+#[test]
+fn without_the_ai_areas_only_hand_made_ones_count() {
+    let src = sample();
+    let map = text::detect(&src.to_rgba8()).unwrap();
+    let mut j = job(true);
+    assert!(prepare_source_text(&src, &j, Some(&map)).solid.is_some(), "AI text found");
+    j.text_ai = false;
+    assert!(prepare_source_text(&src, &j, Some(&map)).solid.is_none(), "AI areas ignored");
+    j.erase = vec![Stroke { mode: BrushMode::Teks, r: 1.0, pts: vec![[600.0, 420.0], [700.0, 420.0], [700.0, 520.0], [600.0, 520.0]], layer: None, fill: true }];
+    let p = prepare_source_text(&src, &j, Some(&map));
+    let m = p.solid.expect("hand-made area");
+    let on = m.iter().filter(|&&v| v > 0.0).count();
+    assert!(on > 0 && on <= 100 * 100, "{on}");
+    assert!(m[300 * p.w + 100] == 0.0, "nothing outside the area");
 }

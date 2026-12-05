@@ -378,6 +378,7 @@ fn prep_key(src_id: u32, job: &Job) -> String {
         job.rotate,
         job.mirror,
         job.settings.protect_text,
+        job.text_ai,
     ))
     .unwrap()
 }

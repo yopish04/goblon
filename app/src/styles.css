@@ -422,3 +422,4 @@ input.tiny { width: 54px; flex: none; }
 .bcard .bdel:hover { background: var(--error); }
 .bcard.badd { align-items: center; justify-content: center; gap: 6px; min-height: 180px; border-style: dashed; color: var(--muted); cursor: pointer; font: inherit; }
 .bcard.badd:hover { border-color: var(--line-hover); color: var(--text); }
+.segico { display: inline-flex; align-items: center; gap: 4px; }

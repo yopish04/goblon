@@ -91,7 +91,7 @@ export const DEFAULTS = {
   rotate: 0, // turn clockwise 0 | 90 | 180 | 270 (after crop / trim, before halftone)
   mirror: false, // mirror left-right
   marginMm: 0, // transparent margin around the exported PNG
-  erase: [], // brush strokes [{mode: 'hapus'|'kembalikan'|'teks'|'bukan-teks', r, pts: [[x, y], ...]}] in source px
+  erase: [], // brush strokes [{mode: 'hapus'|'kembalikan'|'teks'|'bukan-teks', r, pts: [[x, y], ...], fill?: closed area (lasso / polygon)}] in source px
   widthCm: 30,
   unit: 'cm', // cm | in | px (how the size is shown / typed; stored as cm)
   resample: 'lanczos', // lanczos (sharpest) | bicubic (softer, like Photoshop)
@@ -125,6 +125,7 @@ export const DEFAULTS = {
   batchAi: false, // export banyak: AI upscale images below 150 DPI effective first
   aiDevice: 'otomatis', // otomatis = graphics card when it passes its self-test, else processor | cpu
   protectText: false, // "Lindungi teks": detected lettering prints solid (own colours), not screened
+  textAi: true, // with protectText: use the text the AI found (false = only the areas marked by hand)
   textStyle: 'padat', // how protected lettering prints: 'padat' (solid) | 'halus' (finer dots, AM / interlock)
   // print type: 'dtf' | 'sablon' (screen printing: colour separation into films)
   printMode: 'dtf',
@@ -206,6 +207,7 @@ export function toJob(s) {
     bg_tolerance: s.bgTolerance == null ? null : Number(s.bgTolerance),
     bg_pockets: s.bgPockets == null ? null : !!s.bgPockets,
     bg_smart: !!s.bgSmart,
+    text_ai: s.textAi !== false,
     crop: s.crop,
     erase: s.erase || [],
     rotate: [0, 90, 180, 270].includes(s.rotate) ? s.rotate : 0,
@@ -266,7 +268,7 @@ export function shirtCss(s) {
 // ------------------------------------------------------------------ saved settings
 // What is remembered between starts and kept in "Preset saya": the look, not the
 // image-specific crop / background tolerance. Projects keep everything.
-export const IMAGE_KEYS = ['crop', 'erase', 'rotate', 'mirror', 'bgTolerance', 'bgPockets', 'sepInks', 'sepBaseAfter', 'sepSpots']
+export const IMAGE_KEYS = ['crop', 'erase', 'rotate', 'mirror', 'bgTolerance', 'bgPockets', 'sepInks', 'sepBaseAfter', 'sepSpots', 'textAi']
 // the print type is not part of a look (a preset never switches DTF / sablon); projects keep it
 export const LOOK_KEYS = Object.keys(DEFAULTS).filter((k) => !IMAGE_KEYS.includes(k) && k !== 'printMode')
 export const PROJECT_KEYS = Object.keys(DEFAULTS)
@@ -302,7 +304,8 @@ export const isSpotMode = (m) => m === 'spot-tambah' || m === 'spot-hapus'
 export const textFineLpi = (lpi, dpi) => Math.max(lpi, Math.min(Math.max(lpi * 2, 45), Math.min(75, dpi / 4)))
 const okStroke = (s) => s && BRUSH_MODES.includes(s.mode) && Number.isFinite(s.r) && s.r >= 0.5 && s.r <= 5000 &&
   (s.layer === undefined || (Number.isInteger(s.layer) && s.layer >= 0 && s.layer < 8)) &&
-  Array.isArray(s.pts) && s.pts.length > 0 && s.pts.every((p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+  (s.fill === undefined || typeof s.fill === 'boolean') &&
+  Array.isArray(s.pts) && s.pts.length > (s.fill ? 2 : 0) && s.pts.every((p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
 
 /** valid spot layers ([{rgb, ink?, tol, area, name?, catId?}], at most 8) */
 const okRgb = (c) => Array.isArray(c) && c.length === 3 && c.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)

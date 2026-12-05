@@ -26,6 +26,8 @@ const P = {
   refresh: <><path d="M3 12a9 9 0 0 1 9-9 9.8 9.8 0 0 1 6.7 2.7L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.8 9.8 0 0 1-6.7-2.7L3 16" /><path d="M8 16H3v5" /></>,
   files: <><rect width="14" height="14" x="8" y="8" rx="2" /><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></>,
   grid: <><rect width="7" height="7" x="3" y="3" rx="1" /><rect width="7" height="7" x="14" y="3" rx="1" /><rect width="7" height="7" x="14" y="14" rx="1" /><rect width="7" height="7" x="3" y="14" rx="1" /></>,
+  lasso: <><path d="M7 22a5 5 0 0 1-2-4" /><path d="M3.3 14A6.8 6.8 0 0 1 2 10c0-4.4 4.5-8 10-8s10 3.6 10 8-4.5 8-10 8a12 12 0 0 1-5-1" /><circle cx="5" cy="16" r="2" /></>,
+  polygon: <><path d="M12 3 21 9.5 17.5 20h-11L3 9.5z" /><rect x="10.5" y="1.5" width="3" height="3" fill="currentColor" stroke="none" /><rect x="19.5" y="8" width="3" height="3" fill="currentColor" stroke="none" /><rect x="1.5" y="8" width="3" height="3" fill="currentColor" stroke="none" /></>,
   brush: <><path d="m9.1 11.9 8-8.1a2.9 2.9 0 1 1 4.1 4.1l-8.1 8" /><path d="M7.1 14.9c-1.7 0-3 1.4-3 3 0 1.4-2.5 1.6-2 2 1.1 1.1 2.5 2.1 4 2.1 2.2 0 4-1.8 4-4a3 3 0 0 0-3-3.1z" /></>,
   chevron: <path d="m6 9 6 6 6-6" />,
   x: <path d="M18 6 6 18M6 6l12 12" />,

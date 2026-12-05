@@ -154,7 +154,7 @@ export default function App() {
     }
   }, [])
   const [brushOn, setBrushOn] = useState(false)
-  const [brush, setBrush] = useState({ mode: 'hapus', size: 40 })
+  const [brush, setBrush] = useState({ mode: 'hapus', size: 40, tool: 'kuas' }) // tool: kuas | laso | poligon
   const [showText, setShowText] = useState(false) // hatch the "Lindungi teks" areas in the preview
   const hatchRef = useRef(false)
   const [prog, setProg] = useState(null) // {gen, rows, h}
@@ -767,13 +767,14 @@ export default function App() {
     const [px, py] = ori.rot === 90 ? [v, bh - u] : ori.rot === 180 ? [bw - u, bh - v] : ori.rot === 270 ? [bw - v, u] : [u, v]
     return [box[0] + px, box[1] + py]
   }
-  const addStroke = (pts) => {
+  // a brush stroke, or a closed area (lasso / polygon: fill, r not used)
+  const addStroke = (pts, fill = false) => {
     const r2 = (v) => Math.round(v * 100) / 100
-    const stroke = { mode: brush.mode, r: brush.size / 2, pts: pts.map((q) => viewToSrc(q).map(r2)), ...(brush.mode === 'spot-tambah' ? { layer: brush.layer || 0 } : {}) }
+    const stroke = { mode: brush.mode, r: fill ? 1 : brush.size / 2, pts: pts.map((q) => viewToSrc(q).map(r2)), ...(brush.mode === 'spot-tambah' ? { layer: brush.layer || 0 } : {}), ...(fill ? { fill: true } : {}) }
     hist.current.t = 0 // every stroke is its own undo step
     setS((o) => ({ ...o, erase: [...(o.erase || []), stroke] }))
   }
-  const brushView = brushOn && img && !cropping ? { r: brush.size / 2 / (asliView ? 1 : printScale[0]), mode: brush.mode, onStroke: addStroke } : null
+  const brushView = brushOn && img && !cropping ? { r: brush.size / 2 / (asliView ? 1 : printScale[0]), mode: brush.mode, tool: brush.tool || 'kuas', onStroke: addStroke } : null
   // turn by +-90 keeping the printed size of the design (width <- height)
   // the printed size stays: a turn by 90° makes the old height the new width.
   // a0 = height / width of the design unturned (from the last render, whatever its turn)
@@ -1233,14 +1234,20 @@ export default function App() {
               {s.sepSpots.map((p, j) => <option key={j} value={j}>S{j + 1}</option>)}
             </select>
           )}
-          <span className="small">{L('Kuas', 'Brush')}</span>
-          <input type="range" className="brushsize" min="0" max="1000" value={Math.round((Math.log(brush.size) / Math.log(1000)) * 1000)}
-            onChange={(e) => setBrush((b) => ({ ...b, size: Math.max(1, Math.round(Math.exp((Number(e.target.value) / 1000) * Math.log(1000)))) }))} />
-          <span className="mono small">{brush.size} px{brushMm}</span>
+          <Seg value={brush.tool || 'kuas'} onChange={(v) => setBrush((b) => ({ ...b, tool: v }))}
+            options={[['kuas', <span className="segico" title={L('Kuas: tarik untuk mewarnai', 'Brush: drag to paint')}><Icon name="brush" size={15} />{L('Kuas', 'Brush')}</span>],
+              ['laso', <span className="segico" title={L('Laso: tarik melingkari area, dilepas = tertutup', 'Lasso: drag around an area, release closes it')}><Icon name="lasso" size={15} />{L('Laso', 'Lasso')}</span>],
+              ['poligon', <span className="segico" title={L('Poligon: klik sudut-sudutnya; klik titik pertama / klik dua kali / Enter = tutup', 'Polygon: click the corners; first corner / double click / Enter closes')}><Icon name="polygon" size={15} />{L('Poligon', 'Polygon')}</span>]]} />
+          {(brush.tool || 'kuas') === 'kuas' && <span className="small">{L('Kuas', 'Brush')}</span>}
+          {(brush.tool || 'kuas') === 'kuas' && <input type="range" className="brushsize" min="0" max="1000" value={Math.round((Math.log(brush.size) / Math.log(1000)) * 1000)}
+            onChange={(e) => setBrush((b) => ({ ...b, size: Math.max(1, Math.round(Math.exp((Number(e.target.value) / 1000) * Math.log(1000)))) }))} />}
+          {(brush.tool || 'kuas') === 'kuas' && <span className="mono small">{brush.size} px{brushMm}</span>}
+          {brush.tool === 'poligon' && <span className="small">{L('Klik sudut · klik titik pertama / 2× klik / Enter = tutup · Backspace = mundur · Esc = batal', 'Click corners · first corner / double click / Enter = close · Backspace = back · Esc = cancel')}</span>}
+          {brush.tool === 'laso' && <span className="small">{L('Tarik melingkari area, lepas = tertutup', 'Drag around the area, release = closed')}</span>}
           <Help text={(spotTool
             ? L('Tarik di gambar: Tambah ke spot = bagian ini dicetak padat dengan tinta spot (S1, S2, …) walaupun warnanya tidak masuk rentang; Hapus dari spot = bagian ini kembali dicetak halftone biasa (mis. warna logo yang ikut terpilih di gambar). Coretan tampil berwarna di pratinjau.', 'Drag on the image: Add to spot = this part prints solid in the spot ink (S1, S2, …) even when its colour is outside the range; Remove from spot = this part is screened as usual again (e.g. a logo colour that also got picked in the artwork). Strokes are shown in colour in the preview.')
             : textTool
-            ? L('Tarik di gambar: Teks = bagian ini dicetak sebagai teks (padat atau titik halus, lihat tab Halftone); Bukan teks = halftone biasa lagi. Area teks diberi arsir biru di pratinjau (tidak ikut dicetak).', 'Drag on the image: Text = this part prints as text (solid or fine dots, see the Halftone tab); Not text = normal halftone again. Text areas are hatched blue in the preview (not printed).')
+            ? L('Teks = bagian ini dicetak sebagai teks (padat atau titik halus, lihat tab Halftone); Bukan teks = halftone biasa lagi. Kuas: persis yang diwarnai. Laso / Poligon: lingkari tulisannya, yang dilindungi HANYA hurufnya (latar di dalam area tidak ikut), jadi tidak keluar dari teks. Bukan teks dengan laso / poligon = hapus / perkecil area teks persis di dalam garisnya. Area teks diberi arsir biru di pratinjau (tidak ikut dicetak).', 'Text = this part prints as text (solid or fine dots, see the Halftone tab); Not text = normal halftone again. Brush: exactly what you paint. Lasso / Polygon: draw around the lettering, ONLY the letters are protected (not the background inside), so it does not spill out of the text. Not text with lasso / polygon = remove / shrink a text area exactly inside the line. Text areas are hatched blue in the preview (not printed).')
             : L('Tarik di gambar untuk menghapus. Kembalikan = memunculkan lagi piksel asli.', 'Drag on the image to erase. Restore = bring the original pixels back.')) + L(' [ dan ] = ukuran kuas, Esc = selesai, Ctrl Z = batal.', ' [ and ] = brush size, Esc = done, Ctrl Z = undo.')} />
           <span className="grow" />
           {(spotTool ? spotStrokes : textTool ? textStrokes : eraseStrokes) > 0 && (
@@ -1495,7 +1502,13 @@ export default function App() {
           hint={L('Kuas teks: tandai bagian yang terlewat (Teks) atau yang salah dianggap teks (Bukan teks). Arsir: area teks diberi garis miring biru di pratinjau (hanya tampilan, tidak dicetak).', 'Text brush: mark what was missed (Text) or wrongly taken as text (Not text). Hatch: text areas get blue diagonal lines in the preview (display only, not printed).')}>
           <button className={textBrushOn ? 'btn on' : 'btn'} type="button" disabled={!img} onClick={() => pickBrush(true)}><Icon name="type" /><span>{textBrushOn ? L('Aktif', 'On') : L('Kuas teks…', 'Text brush…')}</span></button>
           <button className={hatch ? 'btn icon on' : 'btn icon'} type="button" disabled={!img} title={L('Tampilkan arsir area teks', 'Show the text area hatching')} onClick={() => setShowText((v) => !v)}><Icon name="eye" /></button>
-          {textStrokes > 0 && <button className="link" type="button" title={L('Buang semua coretan kuas teks', 'Remove all text brush strokes')} onClick={() => clearStrokes(true)}>{L(`hapus (${textStrokes})`, `clear (${textStrokes})`)}</button>}
+          {textStrokes > 0 && <button className="link" type="button" title={L('Buang semua area teks buatan sendiri (kuas, laso, poligon)', 'Remove all hand-made text areas (brush, lasso, polygon)')} onClick={() => clearStrokes(true)}>{L(`reset (${textStrokes})`, `reset (${textStrokes})`)}</button>}
+        </Row>
+      )}
+      {textBrushes && (
+        <Row label={L('Area dari AI', 'AI areas')}
+          hint={L('Pakai: tulisan yang ditemukan AI ikut dilindungi (bisa dikurangi dengan Bukan teks). Abaikan: semua area AI dibuang, hanya area yang Anda buat sendiri dengan kuas / laso / poligon yang dilindungi.', 'Use: the text the AI found is protected (trim it with Not text). Ignore: all AI areas are dropped, only the areas you make with brush / lasso / polygon are protected.')}>
+          <Seg value={s.textAi === false ? 'off' : 'on'} onChange={(v) => set({ textAi: v === 'on' })} options={[['on', L('Pakai', 'Use')], ['off', L('Abaikan', 'Ignore')]]} />
         </Row>
       )}
       {s.halftoneOn && (

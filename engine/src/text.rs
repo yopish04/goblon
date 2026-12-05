@@ -414,6 +414,55 @@ pub fn solid_mask(map: &TextMap, rgb: &[f32], alpha: &[f32], w: usize, h: usize)
     out
 }
 
+/// the letters inside an area the user drew around lettering (lasso / polygon): box
+/// (x0, y0, bw, bh) of the w-wide image, `inside` over that box. Like a detected word:
+/// the opaque pixels are split in two by colour and the part making up most of the
+/// area's border is the background. Border mostly transparent (background removed) or
+/// no contrast (one flat colour): every opaque pixel of the area. Plus one pixel of
+/// anti-aliased edge around the letters, inside the area. Returns image indices.
+#[allow(clippy::too_many_arguments)]
+pub fn area_letters(rgb: &[f32], alpha: &[f32], w: usize, x0: usize, y0: usize, bw: usize, bh: usize, inside: &[bool]) -> Vec<usize> {
+    let at = |lx: usize, ly: usize| inside[ly * bw + lx];
+    let (mut px, mut edge, mut local) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut edge_all, mut edge_clear) = (0usize, 0usize);
+    for ly in 0..bh {
+        for lx in 0..bw {
+            if !at(lx, ly) {
+                continue;
+            }
+            let on_edge = lx == 0 || ly == 0 || lx + 1 == bw || ly + 1 == bh || !at(lx - 1, ly) || !at(lx + 1, ly) || !at(lx, ly - 1) || !at(lx, ly + 1);
+            let i = (y0 + ly) * w + x0 + lx;
+            edge_all += on_edge as usize;
+            if alpha[i] < 0.5 {
+                edge_clear += on_edge as usize;
+                continue;
+            }
+            px.push(i);
+            edge.push(on_edge);
+            local.push(ly * bw + lx);
+        }
+    }
+    if px.is_empty() {
+        return px;
+    }
+    let rule = if edge_clear * 10 >= edge_all * 7 { None } else { split(&px, &edge, rgb) };
+    let Some(rule) = rule else { return px };
+    let mut core = vec![false; bw * bh];
+    for (k, &i) in px.iter().enumerate() {
+        core[local[k]] = rule.is_text(&rgb[i * 3..i * 3 + 3]);
+    }
+    let mut out = Vec::new();
+    for (k, &i) in px.iter().enumerate() {
+        let l = local[k];
+        let (lx, ly) = (l % bw, l / bw);
+        let near = core[l] || (lx > 0 && core[l - 1]) || (lx + 1 < bw && core[l + 1]) || (ly > 0 && core[l - bw]) || (ly + 1 < bh && core[l + bw]);
+        if near {
+            out.push(i);
+        }
+    }
+    out
+}
+
 /// two classes of the word's pixels must differ at least this much (mean colours,
 /// largest channel difference) to tell letters from background
 const MIN_CONTRAST: f32 = 0.12;

@@ -51,6 +51,8 @@ pub struct Job {
     /// JPEG noise, two colours) with a local background map (`bg::remove_bg_smart`).
     /// Off = the classic one-colour removal (older projects keep their result)
     pub bg_smart: bool,
+    /// "Lindungi teks": use the text the AI found (false = only the areas marked by hand)
+    pub text_ai: bool,
     /// print width in cm; height follows the aspect ratio. None = keep pixels
     pub width_cm: Option<f64>,
     pub settings: Settings,
@@ -76,6 +78,7 @@ impl Default for Job {
             bg_tolerance: None,
             bg_pockets: None,
             bg_smart: false,
+            text_ai: true,
             width_cm: None,
             settings: Settings::default(),
         }
@@ -228,10 +231,10 @@ pub fn prepare_source_text(src: &io::Loaded, job: &Job, text: Option<&text::Text
     }
     if job.settings.protect_text {
         let mut m = match text {
-            Some(t) => text::solid_mask(t, &p.rgb, &p.alpha, p.w, p.h),
-            None => vec![0.0; p.w * p.h],
+            Some(t) if job.text_ai => text::solid_mask(t, &p.rgb, &p.alpha, p.w, p.h),
+            _ => vec![0.0; p.w * p.h],
         };
-        erase::apply_text(&mut m, p.w, p.h, &job.erase);
+        erase::apply_text(&mut m, p.w, p.h, &job.erase, &p.rgb, &p.alpha);
         if m.iter().any(|&v| v > 0.0) {
             p.solid = Some(m);
         }

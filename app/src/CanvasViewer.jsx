@@ -86,8 +86,10 @@ function hatchTile(dpr) {
  *                  the box can be moved, resized at its 8 handles (Shift = keep ratio)
  *                  or drawn anew; Enter / double click applies, Esc cancels
  *  onView(view)    reports {zoom, x, y} (cursor in print px) for the status bar
- *  brush           brush tool {r (radius in image px), mode: 'hapus'|'kembalikan'|'teks'|'bukan-teks', onStroke(pts)}:
- *                  left drag paints a stroke (shown red / green until the new render arrives)
+ *  brush           brush tool {r (radius in image px), mode: 'hapus'|'kembalikan'|'teks'|'bukan-teks', tool, onStroke(pts, fill)}:
+ *                  tool 'kuas': left drag paints a stroke (shown red / green until the new render arrives);
+ *                  'laso': drag around an area, it closes on release; 'poligon': click the corners,
+ *                  click the first one / double click / Enter closes, Backspace = one corner back, Esc = cancel
  *  strokes         committed strokes in image px, drawn on top (Asli view)
  *  hatch           hatch the "Lindungi teks" areas (overview.text / 'text' tiles: alpha = protected)
  */
@@ -108,6 +110,7 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
   const cropDraft = useRef(null)
   const hover = useRef(null) // cursor in image px (brush outline)
   const painted = useRef([]) // strokes sent to the app, shown until the image updates
+  const poly = useRef([]) // corners of the polygon being placed (image px)
   const tick = useRef(0)
   const live = useRef(props)
   live.current = props
@@ -381,6 +384,10 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
     }
     // eraser strokes: committed ones (Asli), sent ones until the render arrives, the one being drawn
     const strokeList = [...(p.strokes || []), ...painted.current, ...(drag.current?.kind === 'brush' ? [drag.current.stroke] : [])]
+    const shape = (pts) => {
+      ctx.beginPath()
+      pts.forEach(([x, y], i) => (i ? ctx.lineTo(ox + x * z, oy + y * z) : ctx.moveTo(ox + x * z, oy + y * z)))
+    }
     if (strokeList.length) {
       ctx.save()
       ctx.lineCap = 'round'
@@ -389,6 +396,14 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
         const col = { hapus: 'rgba(255,70,70,.55)', kembalikan: 'rgba(80,220,140,.55)', teks: 'rgba(70,150,255,.5)', 'bukan-teks': 'rgba(255,170,40,.5)', 'spot-tambah': 'rgba(60,230,200,.5)', 'spot-hapus': 'rgba(230,60,200,.5)' }[st.mode] || 'rgba(255,70,70,.55)'
         ctx.strokeStyle = col
         ctx.fillStyle = col
+        if (st.fill) {
+          shape(st.pts)
+          ctx.closePath()
+          ctx.fill()
+          ctx.lineWidth = 1.5 * dpr
+          ctx.stroke()
+          continue
+        }
         ctx.lineWidth = Math.max(1, 2 * st.r * z)
         ctx.beginPath()
         if (st.pts.length === 1) {
@@ -401,8 +416,34 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
       }
       ctx.restore()
     }
+    // the lasso / polygon being drawn: dashed outline, polygon corners as squares
+    const open = drag.current?.kind === 'lasso' ? drag.current.pts : p.brush?.tool === 'poligon' && poly.current.length ? [...poly.current, ...(hover.current ? [hover.current] : [])] : null
+    if (open) {
+      ctx.save()
+      shape(open)
+      if (drag.current?.kind === 'lasso') ctx.closePath()
+      ctx.lineWidth = 2 * dpr
+      ctx.strokeStyle = 'rgba(0,0,0,.85)'
+      ctx.stroke()
+      ctx.setLineDash([5 * dpr, 4 * dpr])
+      ctx.lineWidth = 1.5 * dpr
+      ctx.strokeStyle = '#ffffff'
+      ctx.stroke()
+      ctx.setLineDash([])
+      if (p.brush?.tool === 'poligon') {
+        poly.current.forEach(([x, y], i) => {
+          const s = (i === 0 ? 5 : 3.5) * dpr
+          ctx.fillStyle = i === 0 ? cssVar('--accent', '#b7ff72') : '#ffffff'
+          ctx.strokeStyle = '#000'
+          ctx.lineWidth = 1 * dpr
+          ctx.fillRect(ox + x * z - s, oy + y * z - s, 2 * s, 2 * s)
+          ctx.strokeRect(ox + x * z - s, oy + y * z - s, 2 * s, 2 * s)
+        })
+      }
+      ctx.restore()
+    }
     // brush outline at the cursor
-    if (p.brush && hover.current) {
+    if (p.brush && (p.brush.tool || 'kuas') === 'kuas' && hover.current) {
       const R = Math.max(1.5 * dpr, p.brush.r * z)
       const [hx, hy] = [ox + hover.current[0] * z, oy + hover.current[1] * z]
       ctx.lineWidth = 1 * dpr
@@ -562,15 +603,49 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
         setCursor('grab')
       }
     }
+    // a polygon being placed: Enter closes, Backspace = one corner back, Esc cancels it
+    // (capture phase: before the app's Esc, which ends the brush)
+    const kpoly = (e) => {
+      if (!poly.current.length) return
+      const tag = (e.target && e.target.tagName) || ''
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return
+      if (e.key === 'Enter') finishPoly()
+      else if (e.key === 'Escape') poly.current = []
+      else if (e.key === 'Backspace') poly.current = poly.current.slice(0, -1)
+      else return
+      e.preventDefault()
+      e.stopPropagation()
+      draw()
+    }
+    window.addEventListener('keydown', kpoly, true)
     window.addEventListener('keydown', kd)
     window.addEventListener('keyup', ku)
     return () => {
+      window.removeEventListener('keydown', kpoly, true)
       window.removeEventListener('keydown', kd)
       window.removeEventListener('keyup', ku)
     }
   }, [fitView])
 
   useEffect(() => setCursor(brush ? 'crosshair' : 'grab'), [cropping, !!brush])
+  useEffect(() => {
+    poly.current = []
+    draw()
+  }, [brush?.tool, brush?.mode, !!brush])
+  // a closed area (lasso / polygon) to the app: at least 3 distinct corners
+  const sendArea = (pts) => {
+    const br = live.current.brush
+    const q = pts.filter((p, i) => i === 0 || Math.hypot(p[0] - pts[i - 1][0], p[1] - pts[i - 1][1]) > 1e-6)
+    if (!br || q.length < 3) return
+    painted.current = [...painted.current, { mode: br.mode, r: 1, pts: q, fill: true }]
+    br.onStroke(q, true)
+  }
+  const finishPoly = () => {
+    const pts = poly.current
+    poly.current = []
+    sendArea(pts)
+    draw()
+  }
 
   const nearDivider = (sx) => {
     if (mode !== 'split') return false
@@ -584,6 +659,19 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
     const pan = e.button === 1 || space.current || (!cropping && !br && e.button === 0 && !nearDivider(sx))
     if (e.button === 0 && nearDivider(sx) && !space.current) {
       drag.current = { kind: 'split' }
+    } else if (br && e.button === 0 && !space.current && br.tool === 'poligon') {
+      // a corner; on the first corner again (within 8 screen px): close
+      const q = toPrint(sx, sy)
+      const p = poly.current
+      const z = view.current.z
+      if (p.length >= 3 && Math.hypot((q[0] - p[0][0]) * z, (q[1] - p[0][1]) * z) <= 8) finishPoly()
+      else poly.current = [...p, q]
+      hover.current = q
+      draw()
+      return
+    } else if (br && e.button === 0 && !space.current && br.tool === 'laso') {
+      drag.current = { kind: 'lasso', pts: [toPrint(sx, sy)] }
+      draw()
     } else if (br && e.button === 0 && !space.current) {
       const q = toPrint(sx, sy)
       drag.current = { kind: 'brush', stroke: { mode: br.mode, r: br.r, pts: [q] } }
@@ -617,6 +705,12 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
         // a point every ~1/4 brush radius (and at least every 2 screen px)
         const step = Math.max(d.stroke.r / 4, 2 / view.current.z)
         if (Math.hypot(q[0] - last[0], q[1] - last[1]) >= step) pts.push(q)
+        hover.current = q
+      } else if (d.kind === 'lasso') {
+        // a corner every 2 screen px
+        const q = toPrint(mx, my)
+        const last = d.pts[d.pts.length - 1]
+        if (Math.hypot(q[0] - last[0], q[1] - last[1]) * view.current.z >= 2) d.pts.push(q)
         hover.current = q
       } else if (d.kind === 'split') {
         const v = view.current
@@ -676,6 +770,11 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
         draw()
         return
       }
+      if (d && d.kind === 'lasso') {
+        sendArea(d.pts)
+        draw()
+        return
+      }
       if (d && d.kind === 'crop' && cropDraft.current) {
         // a click without a drag keeps the previous box
         const c = cropDraft.current
@@ -708,7 +807,11 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
       if (cropHit(sx, sy) === 'in') applyCrop()
       return
     }
-    if (brush) return
+    if (brush) {
+      // the two clicks of a double click were corners already
+      if (brush.tool === 'poligon' && poly.current.length >= 3) finishPoly()
+      return
+    }
     if (Math.abs(view.current.z * dpr() - 1) < 1e-6) fitView()
     else zoomAt(1 / dpr(), sx, sy)
   }
