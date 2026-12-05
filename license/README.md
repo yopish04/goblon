@@ -11,6 +11,12 @@ Supabase project `studiozea-lisensi` (ref `oepnwjjjzmvfxfyirrpc`).
   `admin_list` / `admin_create` / `admin_update` / `admin_free` for an owner licence key on
   a PC activated on it (the "Kelola lisensi" window in the app).
 
+Admin web page: `admin/index.html` in the public repo yopish04/studiozea-update (GitHub
+Pages). Login with Supabase Auth (email + password); only a signed-in account whose
+confirmed email is in `private.admin_emails` sees or changes licences (row level security).
+Add an admin by hand in the SQL editor: `insert into private.admin_emails values ('...');`
+(emails are not kept in this repo).
+
 The app (`app/src-tauri/src/license.rs`) has the public key built in and accepts a token
 only when its signature and PC id are right. Rules:
 
