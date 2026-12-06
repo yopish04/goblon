@@ -255,7 +255,7 @@ pub fn prepare_source_text(src: &io::Loaded, job: &Job, text: Option<&text::Text
             p = crop(&p, [x0, y0, x1, y1]);
         }
     }
-    if job.mirror || job.rotate % 360 != 0 {
+    if job.mirror || !job.rotate.is_multiple_of(360) {
         let (rgb, alpha, w, h) = resize::orient(&p.rgb, &p.alpha, p.w, p.h, job.rotate, job.mirror);
         let solid = p.solid.as_ref().map(|s| resize::orient_plane(s, p.w, p.h, job.rotate, job.mirror));
         // a label plane: orient as floats (an exact permutation) and back

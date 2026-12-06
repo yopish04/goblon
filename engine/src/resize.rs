@@ -130,12 +130,15 @@ pub fn resize_plane(src: &[f32], w: usize, h: usize, ow: usize, oh: usize, f: Re
         out.par_chunks_mut(cw).enumerate().for_each(|(yy, row)| {
             let (ymin, ymax) = co.bounds[yy];
             let k = &co.k[yy * co.ksize..];
-            for (xx, o) in row.iter_mut().enumerate() {
-                let mut ss = 0.0f64;
-                for y in 0..ymax {
-                    ss += cur[(y + ymin) * cw + xx] as f64 * k[y];
+            // row by row: one f64 sum per column, the taps added in the same order
+            let mut acc = vec![0.0f64; cw];
+            for (y, &ky) in k[..ymax].iter().enumerate() {
+                for (a, &v) in acc.iter_mut().zip(&cur[(y + ymin) * cw..(y + ymin + 1) * cw]) {
+                    *a += v as f64 * ky;
                 }
-                *o = ss as f32;
+            }
+            for (o, a) in row.iter_mut().zip(&acc) {
+                *o = *a as f32;
             }
         });
         cur = out;
@@ -160,6 +163,7 @@ pub fn premul_resize_with(
 ) -> (Vec<f32>, Vec<f32>) {
     let n = w * h;
     let planes: Vec<Vec<f32>> = (0..4)
+        .into_par_iter()
         .map(|c| {
             if c == 3 {
                 alpha.to_vec()
@@ -173,14 +177,14 @@ pub fn premul_resize_with(
         .map(|pl| resize_plane(pl, w, h, ow, oh, f))
         .collect();
     let on = ow * oh;
-    let a: Vec<f32> = rs[3].iter().map(|&v| v.clamp(0.0, 1.0)).collect();
+    let a: Vec<f32> = rs[3].par_iter().map(|&v| v.clamp(0.0, 1.0)).collect();
     let mut c = vec![0f32; on * 3];
-    for p in 0..on {
+    c.par_chunks_mut(3).enumerate().for_each(|(p, px)| {
         let d = a[p].max(1e-4);
         for ch in 0..3 {
-            c[p * 3 + ch] = (rs[ch][p] / d).clamp(0.0, 1.0);
+            px[ch] = (rs[ch][p] / d).clamp(0.0, 1.0);
         }
-    }
+    });
     (c, a)
 }
 

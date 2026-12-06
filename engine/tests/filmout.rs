@@ -179,6 +179,29 @@ fn pdf_has_the_info_page_and_one_real_size_page_per_film() {
     // the film page is the film's real size (points)
     let pw = sheets[0].w as f64 / dpi * 72.0;
     assert!(find(&b, format!("/MediaBox [0 0 {pw:.3} ").as_bytes(), 0).is_some());
+    // each film page's image is the film itself: 1 bit per pixel (1 = white), rows
+    // padded to a byte
+    let mut at = 0;
+    for s in &sheets {
+        let d = find(&b, b"/BitsPerComponent 1 /Filter /FlateDecode", at).unwrap();
+        at = find(&b, b">>\nstream\n", d).unwrap() + 10;
+        let mut bits = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&b[at..]), &mut bits).unwrap();
+        let rb = s.w.div_ceil(8);
+        let want: Vec<u8> = sheet_px(s)
+            .chunks(s.w)
+            .flat_map(|r| {
+                let mut o = vec![0u8; rb];
+                for (x, &v) in r.iter().enumerate() {
+                    if v != 0 {
+                        o[x >> 3] |= 0x80 >> (x & 7);
+                    }
+                }
+                o
+            })
+            .collect();
+        assert_eq!(bits, want);
+    }
     // the info page alone
     let path = out_dir().join("info.pdf");
     write_pdf(&path, &info(), None, &[], dpi).unwrap();

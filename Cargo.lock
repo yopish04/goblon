@@ -4301,6 +4301,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tract-linalg",
  "tract-onnx",
  "wgpu",
 ]
@@ -5220,6 +5221,7 @@ dependencies = [
  "minijinja",
  "num-traits",
  "pastey",
+ "rayon",
  "tract-data",
  "walkdir",
 ]

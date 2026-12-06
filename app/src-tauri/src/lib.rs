@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::Serialize;
 use studiozea_engine::band::{tone_rgba, Overview, Packed, Plan};
 use studiozea_engine::{dtf, io, screen_info, Job, Prepared, ScreenInfo, Shirt};
@@ -142,7 +143,7 @@ struct RenderJob {
     bands: Vec<AtomicBool>,
     band_rows: usize,
     overview: Mutex<Overview>,
-    source_overview: Arc<(Vec<u8>, usize, usize)>,
+    source_overview: Arc<OverviewPx>,
     /// the prepared image (its "Lindungi teks" mask for the viewer's hatching)
     prep: Arc<studiozea_engine::Prepared>,
     /// overview of that mask, made when the viewer first asks
@@ -201,7 +202,7 @@ struct AppState {
 struct PrepEntry {
     key: String,
     prep: Arc<Prepared>,
-    overview: Arc<(Vec<u8>, usize, usize)>,
+    overview: Arc<OverviewPx>,
 }
 
 /// last prepared image; prepare_source runs one at a time (PREP_LOCK) so overlapping
@@ -234,8 +235,11 @@ fn empty() -> tauri::ipc::Response {
     tauri::ipc::Response::new(vec![0u8; 16])
 }
 
+/// an RGBA8 overview: pixels, width, height
+type OverviewPx = (Vec<u8>, usize, usize);
+
 /// continuous-tone RGBA8 overview of a float image (box average, no big buffers)
-fn tone_overview(rgb: &[f32], a: &[f32], w: usize, h: usize, max: usize) -> (Vec<u8>, usize, usize) {
+fn tone_overview(rgb: &[f32], a: &[f32], w: usize, h: usize, max: usize) -> OverviewPx {
     let f = w.max(h).div_ceil(max).max(1);
     if f == 1 {
         return (tone_rgba(rgb, a), w, h);
@@ -277,7 +281,7 @@ async fn open_image(path: String, state: State<'_>) -> Result<ImageInfo, String>
                 MAX_SOURCE_PX / 1_000_000
             ));
         }
-        let f = ((img.w.max(img.h) + OVERVIEW_MAX - 1) / OVERVIEW_MAX).max(1);
+        let f = img.w.max(img.h).div_ceil(OVERVIEW_MAX).max(1);
         let (ow, oh) = (img.w.div_ceil(f), img.h.div_ceil(f));
         let overview = box_rgba8(&img, 0, 0, ow, oh, f);
         Ok(Source {
@@ -443,7 +447,7 @@ fn check_job(job: &Job) -> Result<(), String> {
 
 /// the prepared image (source resolution) of `job` and its overview, from the cache
 /// when nothing that matters changed; None when a newer request (`gen`) is waiting
-fn prepared_for(src: &Arc<Source>, job: &Job, gen: u32) -> Option<(Arc<Prepared>, Arc<(Vec<u8>, usize, usize)>)> {
+fn prepared_for(src: &Arc<Source>, job: &Job, gen: u32) -> Option<(Arc<Prepared>, Arc<OverviewPx>)> {
     let key = prep_key(src.id, job);
     let _one = PREP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = PREP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -636,7 +640,7 @@ fn current(state: &State<'_>) -> Result<Arc<RenderJob>, String> {
 /// pixels each), for the viewer's hatching
 fn box_mask(m: &[f32], w: usize, h: usize, tw: usize, th: usize, f: usize) -> Vec<u8> {
     let mut out = vec![0u8; tw * th * 4];
-    out.chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
+    out.par_chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
         for tx in 0..tw {
             let (mut n, mut k) = (0u32, 0u32);
             for y in ty * f..((ty + 1) * f).min(h) {
@@ -743,7 +747,7 @@ async fn tile(kind: String, level: u32, tx: usize, ty: usize, state: State<'_>) 
 /// box-averaged straight-alpha RGBA8 of an 8-bit image region (f x f source pixels each)
 fn box_rgba8(img: &io::Rgba8, x0: usize, y0: usize, tw: usize, th: usize, f: usize) -> Vec<u8> {
     let mut out = vec![0u8; tw * th * 4];
-    out.chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
+    out.par_chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
         for tx in 0..tw {
             let (mut n, mut sa, mut s) = (0u64, 0u64, [0u64; 3]);
             for dy in 0..f {
@@ -778,6 +782,7 @@ fn box_rgba8(img: &io::Rgba8, x0: usize, y0: usize, tw: usize, th: usize, f: usi
 }
 
 /// box-averaged straight-alpha RGBA8 of a float image region
+#[allow(clippy::too_many_arguments)]
 fn box_tone(
     rgb: &[f32],
     a: &[f32],
@@ -790,7 +795,7 @@ fn box_tone(
     f: usize,
 ) -> Vec<u8> {
     let mut out = vec![0u8; tw * th * 4];
-    for ty in 0..th {
+    out.par_chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
         for tx in 0..tw {
             let (mut n, mut sa, mut s) = (0f32, 0f32, [0f32; 3]);
             for dy in 0..f {
@@ -811,7 +816,7 @@ fn box_tone(
                     }
                 }
             }
-            let o = &mut out[(ty * tw + tx) * 4..(ty * tw + tx) * 4 + 4];
+            let o = &mut row[tx * 4..tx * 4 + 4];
             if n > 0.0 && sa > 0.0 {
                 for c in 0..3 {
                     o[c] = (s[c] / sa * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -819,7 +824,7 @@ fn box_tone(
                 o[3] = (sa / n * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
-    }
+    });
     out
 }
 
@@ -908,8 +913,6 @@ fn free_path_ext(dir: &std::path::Path, name: &str, ext: &str) -> PathBuf {
     p
 }
 
-/// one image of a batch: open, prepare (automatic background, no crop / eraser), size
-/// (fixed width or fit in a box), render band by band, save. Returns the output path.
 /// AI factor for a design `src_w` px wide printed `width_cm` wide at `dpi`: None when the
 /// source is sharp enough (>= LOW_DPI effective), else 2 or 4 (4 when 2 is not enough)
 fn ai_factor(src_w: usize, width_cm: f64, dpi: f64) -> Option<upscale::Scale> {
@@ -923,6 +926,7 @@ fn ai_factor(src_w: usize, width_cm: f64, dpi: f64) -> Option<upscale::Scale> {
 /// one image of a batch: open, prepare (automatic background, no crop / eraser), size
 /// (fixed width or fit in a box), optionally AI upscale a low-resolution source first,
 /// render band by band, save. Returns the output path.
+#[allow(clippy::too_many_arguments)]
 fn batch_one(
     path: &std::path::Path,
     out_dir: &std::path::Path,
@@ -996,6 +1000,7 @@ fn batch_one(
 
 /// export many images with the same settings, one after the other (events
 /// "batch-item" per step and "batch-done" at the end; batch_cancel stops it)
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn batch_export(
     paths: Vec<String>,
@@ -1312,7 +1317,7 @@ fn prune_ai_cache(cache: &std::path::Path, keep: &[&std::path::Path]) {
             (newest, bytes, dir)
         })
         .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.0));
     let mut total = 0;
     for (i, (_, bytes, dir)) in entries.iter().enumerate() {
         total += bytes;
@@ -1440,7 +1445,7 @@ struct SepJob {
     gen: u32,
     dpi: f64,
     plan: Plan,
-    source_overview: Arc<(Vec<u8>, usize, usize)>,
+    source_overview: Arc<OverviewPx>,
     films: Vec<sablon::Film>,
     preview: io::Rgba8,
     preview_overview: (Vec<u8>, usize, usize),
@@ -1554,7 +1559,7 @@ type SepBuilt = (SepJob, Vec<FilmInfo>, Vec<sablon::Ink>, usize, f32, Vec<[u8; 3
 
 /// separate a prepared design at print size (`job.width_cm`); None when a newer request
 /// (`gen`) is waiting
-fn sep_build(prep: &Arc<Prepared>, source_overview: Arc<(Vec<u8>, usize, usize)>, job: &Job, sep: &sablon::SepSettings, gen: u32) -> Result<Option<SepBuilt>, String> {
+fn sep_build(prep: &Arc<Prepared>, source_overview: Arc<OverviewPx>, job: &Job, sep: &sablon::SepSettings, gen: u32) -> Result<Option<SepBuilt>, String> {
     let (w, h) = studiozea_engine::print_size(prep, job);
     let dpi = job.settings.dpi;
     if w * h > MAX_SEP_PX {
@@ -1650,8 +1655,12 @@ async fn sep_batch_one(path: String, job: Job, sep: sablon::SepSettings, fit_cm:
     sep_keep(built, &prep, t0, words, &state)
 }
 
+/// a separation made from a file: the separation, the prepared design, the words found
+/// ("Lindungi teks")
+type SepFromFile = (SepBuilt, Arc<Prepared>, Option<usize>);
+
 /// sep_batch_one without the app: open, prepare and separate one image file
-fn sep_from_file(path: &str, mut job: Job, sep: &sablon::SepSettings, fit_cm: Option<[f64; 2]>, gen: u32) -> Result<Option<(SepBuilt, Arc<Prepared>, Option<usize>)>, String> {
+fn sep_from_file(path: &str, mut job: Job, sep: &sablon::SepSettings, fit_cm: Option<[f64; 2]>, gen: u32) -> Result<Option<SepFromFile>, String> {
     let img = io::load_rgba8(std::path::Path::new(&path)).map_err(|e| tr!("file rusak atau bukan gambar ({e:#})", "damaged file or not an image ({e:#})"))?;
     if img.w * img.h > MAX_SOURCE_PX {
         return Err(tr!("gambar terlalu besar ({:.0} Mpx, maksimal {})", "image too large ({:.0} MP, max. {})", (img.w * img.h) as f64 / 1e6, MAX_SOURCE_PX / 1_000_000));
@@ -1694,7 +1703,7 @@ fn sep_job(state: &State<'_>) -> Result<Arc<SepJob>, String> {
 /// white elsewhere, box-averaged f x f
 fn box_film(bits: &sablon::Bits, x0: usize, y0: usize, tw: usize, th: usize, f: usize) -> Vec<u8> {
     let mut out = vec![255u8; tw * th * 4];
-    out.chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
+    out.par_chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
         for tx in 0..tw {
             let (mut n, mut k) = (0u32, 0u32);
             for y in y0 + ty * f..(y0 + (ty + 1) * f).min(bits.h) {
@@ -1703,7 +1712,7 @@ fn box_film(bits: &sablon::Bits, x0: usize, y0: usize, tw: usize, th: usize, f: 
                     k += bits.get(y * bits.w + x) as u32;
                 }
             }
-            let v = if n == 0 { 255 } else { 255 - ((k * 255 + n / 2) / n) as u8 };
+            let v = (k * 255 + n / 2).checked_div(n).map_or(255, |q| 255 - q as u8);
             row[tx * 4..tx * 4 + 3].fill(v);
         }
     });
@@ -2167,8 +2176,10 @@ use studiozea_engine::gang;
 static GANG_RUNNING: AtomicBool = AtomicBool::new(false);
 static GANG_CANCEL: AtomicBool = AtomicBool::new(false);
 /// thumbnails of added designs (path -> w, h, rgba)
-fn gang_thumbs() -> &'static Mutex<std::collections::HashMap<String, (usize, usize, Vec<u8>)>> {
-    static C: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (usize, usize, Vec<u8>)>>> = std::sync::OnceLock::new();
+type Thumbs = std::collections::HashMap<String, (usize, usize, Vec<u8>)>;
+
+fn gang_thumbs() -> &'static Mutex<Thumbs> {
+    static C: std::sync::OnceLock<Mutex<Thumbs>> = std::sync::OnceLock::new();
     C.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 const GANG_THUMB: usize = 384;
@@ -2484,7 +2495,6 @@ fn own_texture_info(p: &std::path::Path) -> Option<TextureInfo> {
 }
 
 fn own_textures(app: &tauri::AppHandle) -> Vec<TextureInfo> {
-    use rayon::prelude::*;
     let Ok(dir) = own_tex_dir(app) else { return Vec::new() };
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| is_texture_file(p)).collect())
@@ -2569,7 +2579,6 @@ fn remove_texture(path: String, app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn textures(app: tauri::AppHandle) -> Result<Vec<TextureInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        use rayon::prelude::*;
         // decoding large textures for the thumbnails: in parallel, order kept
         let mut all: Vec<TextureInfo> = studiozea_engine::library::names()
             .into_par_iter()
@@ -2609,8 +2618,11 @@ struct Swatch {
     thumb: String,
 }
 
-fn swatch_cache() -> &'static Mutex<Vec<(u64, Vec<Swatch>)>> {
-    static C: std::sync::OnceLock<Mutex<Vec<(u64, Vec<Swatch>)>>> = std::sync::OnceLock::new();
+/// pattern swatches by screen angle (its f64 bits; u64::MAX = the default angles)
+type SwatchCache = Vec<(u64, Vec<Swatch>)>;
+
+fn swatch_cache() -> &'static Mutex<SwatchCache> {
+    static C: std::sync::OnceLock<Mutex<SwatchCache>> = std::sync::OnceLock::new();
     C.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -2623,7 +2635,6 @@ async fn pattern_swatches(angle: Option<f64>) -> Result<Vec<Swatch>, String> {
         return Ok(v.clone());
     }
     let v = tauri::async_runtime::spawn_blocking(move || {
-        use rayon::prelude::*;
         use studiozea_engine::{render, Settings, Shape};
         let (w, h) = (168usize, 84usize);
         let mut rgb = vec![0f32; w * h * 3];
@@ -2910,8 +2921,7 @@ mod tests {
         let out = dir.join("hasil");
         std::fs::create_dir_all(&out).unwrap();
 
-        let mut job = Job::default();
-        job.width_cm = Some(20.0);
+        let mut job = Job { width_cm: Some(20.0), ..Job::default() };
         job.settings.dpi = 150.0;
         let sep = sablon::SepSettings::default();
         let mut films_total = 0;

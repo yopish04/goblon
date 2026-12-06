@@ -17,6 +17,9 @@ pub struct Piece {
     pub count: usize,
 }
 
+/// an order to place the pieces in (sort key of a piece)
+type SortKey = fn(&Piece) -> (usize, usize);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placed {
     /// index into the pieces
@@ -269,7 +272,7 @@ pub fn pack_with(pieces: &[Piece], o: &Opts, pins: &[Pin]) -> std::result::Resul
     // several greedy runs (sort orders x rotation rules); keep the shortest film, then
     // the fewest sheets, then the fewest turned designs
     let copies: Vec<usize> = left.iter().enumerate().flat_map(|(i, &n)| std::iter::repeat_n(i, n)).collect();
-    let keys: [fn(&Piece) -> (usize, usize); 4] = [
+    let keys: [SortKey; 4] = [
         |p| (p.w.max(p.h), p.w * p.h),
         |p| (p.h, p.w),
         |p| (p.w, p.h),

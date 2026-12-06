@@ -1278,7 +1278,7 @@ mod tests {
             -725.0, -90.0, -30.0, 0.0, 12.5, 30.0, 45.0, 89.0, 90.0, 135.0, 180.0, 271.0, 359.9,
         ] {
             let (s, c) = sincos_deg(d);
-            let r = (d as f64).to_radians();
+            let r = d.to_radians();
             assert!((s - r.sin()).abs() < 1e-15, "{d}");
             assert!((c - r.cos()).abs() < 1e-15, "{d}");
         }
@@ -1293,7 +1293,7 @@ mod tests {
         let m: Vec<bool> = (0..w * h)
             .map(|_| {
                 st = mix(st);
-                st % 3 == 0
+                st.is_multiple_of(3)
             })
             .collect();
         for k in 1..6 {

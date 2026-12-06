@@ -616,17 +616,14 @@ impl<W: Write> Pdf<'_, W> {
         write!(self.w, "\nendstream\nendobj\n")?;
         Ok(())
     }
-    /// a Flate stream made by `fill` (any length), its length as object `len_id`
-    fn deflate_stream(&mut self, id: usize, dict: &str, fill: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+    /// a Flate stream of the bytes `next` hands over chunk after chunk (`None` at the
+    /// end; deflated on all cores), its length as object `len_id`
+    fn deflate_stream(&mut self, id: usize, dict: &str, next: impl FnMut() -> Result<Option<Vec<u8>>>) -> Result<()> {
         let len_id = self.alloc();
         self.begin(id)?;
         write!(self.w, "<< {dict} /Filter /FlateDecode /Length {len_id} 0 R >>\nstream\n")?;
         let start = self.w.n;
-        {
-            let mut z = flate2::write::ZlibEncoder::new(&mut *self.w, flate2::Compression::new(6));
-            fill(&mut z)?;
-            z.finish()?;
-        }
+        crate::io::write_zlib(&mut *self.w, 6, next)?;
         let len = self.w.n - start;
         write!(self.w, "\nendstream\nendobj\n")?;
         self.obj(len_id, &len.to_string())
@@ -645,10 +642,11 @@ pub fn write_pdf(path: &Path, info: &InfoSheet, preview: Option<Preview>, sheets
         pdf.obj(f1, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")?;
         pdf.obj(f2, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")?;
         let mut kids = Vec::new();
-        let pv_id = match &pv {
+        let pv_id = match pv {
             Some((rgb, iw, ih)) => {
                 let id = pdf.alloc();
-                pdf.deflate_stream(id, &format!("/Type /XObject /Subtype /Image /Width {iw} /Height {ih} /ColorSpace /DeviceRGB /BitsPerComponent 8"), |z| Ok(z.write_all(rgb)?))?;
+                let mut once = Some(rgb);
+                pdf.deflate_stream(id, &format!("/Type /XObject /Subtype /Image /Width {iw} /Height {ih} /ColorSpace /DeviceRGB /BitsPerComponent 8"), || Ok(once.take()))?;
                 Some(id)
             }
             None => None,
@@ -672,23 +670,29 @@ pub fn write_pdf(path: &Path, info: &InfoSheet, preview: Option<Preview>, sheets
         for s in sheets {
             let (img, page, content) = (pdf.alloc(), pdf.alloc(), pdf.alloc());
             let (sw, sh) = (s.w, s.h);
-            pdf.deflate_stream(img, &format!("/Type /XObject /Subtype /Image /Width {sw} /Height {sh} /ColorSpace /DeviceGray /BitsPerComponent 1"), |z| {
-                // 1 bit per pixel, 1 = white, rows padded to a byte
-                let rb = sw.div_ceil(8);
-                for y0 in (0..sh).step_by(256) {
-                    let y1 = (y0 + 256).min(sh);
-                    let gray = s.rows(y0, y1);
-                    let mut packed = vec![0u8; (y1 - y0) * rb];
-                    packed.par_chunks_mut(rb).zip(gray.par_chunks(sw)).for_each(|(o, g)| {
+            // 1 bit per pixel, 1 = white, rows padded to a byte; about 4 MB of rows at once
+            let rb = sw.div_ceil(8);
+            let step = ((4 << 20) / rb).max(1);
+            let mut y0 = 0;
+            pdf.deflate_stream(img, &format!("/Type /XObject /Subtype /Image /Width {sw} /Height {sh} /ColorSpace /DeviceGray /BitsPerComponent 1"), || {
+                if y0 >= sh {
+                    return Ok(None);
+                }
+                let y1 = (y0 + step).min(sh);
+                let mut packed = vec![0u8; (y1 - y0) * rb];
+                packed.par_chunks_mut(rb).enumerate().for_each_init(
+                    || vec![0u8; sw],
+                    |g, (i, o)| {
+                        s.row(y0 + i, g);
                         for (x, &v) in g.iter().enumerate() {
                             if v != 0 {
                                 o[x >> 3] |= 0x80 >> (x & 7);
                             }
                         }
-                    });
-                    z.write_all(&packed)?;
-                }
-                Ok(())
+                    },
+                );
+                y0 = y1;
+                Ok(Some(packed))
             })?;
             let (pw, ph) = (sw as f64 / dpi * 72.0, sh as f64 / dpi * 72.0);
             pdf.stream(content, "", format!("q {pw:.3} 0 0 {ph:.3} 0 0 cm /Im Do Q").as_bytes())?;

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rayon::prelude::*;
 
 use crate::filters::{
-    edt, feature_transform, label, max_filter, min_filter, uniform_filter, uniform_filter1d,
+    feature_transform, label, max_filter, min_filter, small_components, uniform_filter1d, UniformCols,
 };
 use crate::noise::blue_noise;
 use crate::screen::{threshold_tile, Grid, Shape};
@@ -35,13 +35,18 @@ pub fn fm_bits(t: &[f32], w: usize, h: usize, dpi: f64) -> Vec<bool> {
 /// ox and oy must be multiples of `mindot_px(dpi)` so the k x k blocks line up.
 pub fn fm_bits_at(t: &[f32], w: usize, h: usize, dpi: f64, ox: usize, oy: usize) -> Vec<bool> {
     let k = mindot_px(dpi);
-    debug_assert!(ox % k == 0 && oy % k == 0, "window origin must be block aligned");
+    expand_blocks(&fm_blocks_at(t, w, h, dpi, ox, oy), w, h, k)
+}
+
+/// the k x k block bits of `fm_bits_at` (ceil(w/k) x ceil(h/k), row-major)
+pub fn fm_blocks_at(t: &[f32], w: usize, h: usize, dpi: f64, ox: usize, oy: usize) -> Vec<bool> {
+    let k = mindot_px(dpi);
+    debug_assert!(ox.is_multiple_of(k) && oy.is_multiple_of(k), "window origin must be block aligned");
     let (obx, oby) = (ox / k, oy / k);
     let bw = w.div_ceil(k);
     let bn = blue_noise();
     let p = block_means(t, w, h, k);
-    let blocks: Vec<bool> = p.par_iter().enumerate().map(|(bi, &v)| v > bn.at(bi % bw + obx, bi / bw + oby)).collect();
-    expand_blocks(&blocks, w, h, k)
+    p.par_iter().enumerate().map(|(bi, &v)| v > bn.at(bi % bw + obx, bi / bw + oby)).collect()
 }
 
 /// k x k block means of a w x h plane (edge blocks repeat the edge pixels, like
@@ -300,7 +305,12 @@ pub fn safe_zone(dpi: f64, lpi: f64, deg: f64, shape: Shape, grid: Grid) -> (f64
         (Some(a), Some(b)) => (levels[a], levels[b]),
         _ => (0.5, 0.5),
     };
-    zone_cache().lock().unwrap().insert(key, z);
+    let mut c = zone_cache().lock().unwrap();
+    // bounded: experimenting with many LPI / angles must not grow it for ever
+    if c.len() >= 256 {
+        c.clear();
+    }
+    c.insert(key, z);
     z
 }
 
@@ -347,18 +357,29 @@ pub fn channel_at(
     }
     let (lo, hi) = safe_zone(dpi, lpi, deg, shape, grid);
     let (lo, hi) = (lo as f32, hi as f32);
-    let ts = uniform_filter(t, w, h, ((dpi / lpi) as usize).max(3));
-    let fm = fm_bits_at(t, w, h, dpi, ox, oy);
-    (0..w * h)
-        .into_par_iter()
-        .map(|p| {
-            if ts[p] < lo || ts[p] > hi {
-                fm[p]
-            } else {
-                am[p]
+    if w == 0 || h == 0 {
+        return am;
+    }
+    // outside the printable tone zone (local mean over a cell) FM instead of AM; the
+    // local mean row by row, never as a whole float image
+    let cols = UniformCols::new(t, w, h, ((dpi / lpi) as usize).max(3));
+    // the FM bits per k x k block (as `fm_bits_at`, not expanded to pixels)
+    let k = mindot_px(dpi);
+    let bw = w.div_ceil(k);
+    let fm = fm_blocks_at(t, w, h, dpi, ox, oy);
+    am.par_chunks_mut(w).enumerate().for_each_init(
+        || (vec![0f32; w], Vec::new(), Vec::new()),
+        |(ts, line, buf), (y, row)| {
+            cols.row_with(y, ts, line, buf);
+            let fb = &fm[(y / k) * bw..(y / k + 1) * bw];
+            for (x, o) in row.iter_mut().enumerate() {
+                if ts[x] < lo || ts[x] > hi {
+                    *o = fb[x / k];
+                }
             }
-        })
-        .collect()
+        },
+    );
+    am
 }
 
 type CalKey = (u64, Shape, u64, [u64; 3], Grid);
@@ -423,7 +444,12 @@ pub fn calib_curve(lpi: f64, shape: Shape, dpi: f64, angles: [f64; 3], grid: Gri
         .map(|&x| interp(x, &xp, &fp) as f32 as f64)
         .collect();
     let l = Arc::new((lut_t, inv));
-    cal_cache().lock().unwrap().insert(key, l.clone());
+    let mut c = cal_cache().lock().unwrap();
+    // bounded (16 KB a curve): many LPI / angles tried must not grow it for ever
+    if c.len() >= 64 {
+        c.clear();
+    }
+    c.insert(key, l.clone());
     l
 }
 
@@ -438,71 +464,296 @@ pub fn calibrate(
     let l = calib_curve(lpi, shape, dpi, angles, grid);
     let (xp, fp) = (&l.0, &l.1);
     t.par_iter()
-        .map(|&v| interp(v as f64, xp, fp) as f32)
+        .map(|&v| interp_grid(v as f64, xp, fp) as f32)
         .collect()
+}
+
+/// `interp` for the calibration table, whose xp is linspace(0, 1, 1025) (exactly
+/// k / 1024): the interval found by index instead of a binary search, then the same
+/// arithmetic. Any other table goes through `interp`.
+pub(crate) fn interp_grid(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
+    const N: usize = 1024;
+    if xp.len() != N + 1 || !(0.0..=1.0).contains(&x) {
+        return interp(x, xp, fp);
+    }
+    let j = ((x * N as f64) as usize).min(N);
+    debug_assert!(xp[j] <= x && (j == N || xp[j + 1] > x));
+    if j == N || xp[j] == x {
+        return fp[j];
+    }
+    let slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]);
+    slope * (x - xp[j]) + fp[j]
 }
 
 /// RGBA image: remove ink islands < min area, fill holes < min area with the nearest
 /// ink colour, RGB = 0 under transparency. Alpha stays 0/255.
 pub fn clean(o: &mut [u8], w: usize, h: usize, dpi: f64) {
     let amin = minarea_px(dpi);
-    let op: Vec<bool> = (0..w * h).map(|p| o[p * 4 + 3] == 255).collect();
-    let (lab, sizes) = label(&op, w, h);
-    let op2: Vec<bool> = (0..w * h)
-        .map(|p| op[p] && !(lab[p] != 0 && sizes[lab[p] as usize] < amin))
-        .collect();
-    let holes: Vec<bool> = op2.iter().map(|&v| !v).collect();
-    let (hl, hs) = label(&holes, w, h);
-    let fill: Vec<bool> = (0..w * h)
-        .map(|p| hl[p] != 0 && hs[hl[p] as usize] < amin)
-        .collect();
-    let src = o.to_vec();
-    if fill.iter().any(|&f| f) {
-        let ft = feature_transform(&holes, w, h);
-        for p in 0..w * h {
-            if fill[p] {
-                // numpy indexing: -1 wraps to the last row / column
-                let fy = ft[p][0].rem_euclid(h as i64) as usize;
-                let fx = ft[p][1].rem_euclid(w as i64) as usize;
-                let q = fy * w + fx;
-                o[p * 4] = src[q * 4];
-                o[p * 4 + 1] = src[q * 4 + 1];
-                o[p * 4 + 2] = src[q * 4 + 2];
+    let op: Vec<bool> = o.par_chunks(4).map(|px| px[3] == 255).collect();
+    let tiny = small_components(&op, w, h, amin);
+    let op2: Vec<bool> = op.par_iter().zip(tiny.par_iter()).map(|(&a, &t)| a && !t).collect();
+    drop((op, tiny));
+    let holes: Vec<bool> = op2.par_iter().map(|&v| !v).collect();
+    let fill = small_components(&holes, w, h, amin);
+    if !op2.par_iter().any(|&v| v) {
+        // no ink at all (only an image smaller than the minimum area can have a hole to
+        // fill then): the whole-image transform, as scipy
+        if fill.iter().any(|&f| f) {
+            let src = o.to_vec();
+            let ft = feature_transform(&holes, w, h);
+            for p in 0..w * h {
+                if fill[p] {
+                    // numpy indexing: -1 wraps to the last row / column
+                    let fy = ft[p][0].rem_euclid(h as i64) as usize;
+                    let fx = ft[p][1].rem_euclid(w as i64) as usize;
+                    let q = fy * w + fx;
+                    o[p * 4..p * 4 + 3].copy_from_slice(&src[q * 4..q * 4 + 3]);
+                }
             }
         }
-    }
-    for p in 0..w * h {
-        let on = op2[p] || fill[p];
-        o[p * 4 + 3] = if on { 255 } else { 0 };
-        if !on {
-            o[p * 4] = 0;
-            o[p * 4 + 1] = 0;
-            o[p * 4 + 2] = 0;
+    } else {
+        for (p, q) in fill_sources(&holes, &fill, w, h, amin as usize) {
+            o.copy_within(q * 4..q * 4 + 3, p * 4);
         }
     }
+    o.par_chunks_mut(4).zip(op2.par_iter().zip(fill.par_iter())).for_each(|(px, (&ink, &f))| {
+        if ink || f {
+            px[3] = 255;
+        } else {
+            px.fill(0);
+        }
+    });
+}
+
+/// (fill pixel, the ink pixel whose colour it takes) for every pixel of `fill` (holes
+/// of fewer than `amin` pixels in `holes`): the nearest ink pixel as scipy's feature
+/// transform of `holes` picks it (ties included), computed in a small window around
+/// each hole instead of over the whole image. A hole of fewer than `amin` pixels has
+/// ink within `amin` pixels of every pixel, and every site the transform compares for
+/// that distance lies inside the hole's bounding box grown by `amin`, so the window
+/// gives the same pixel (`fill_sources_equal_whole_image_transform` checks it).
+/// The image must have some ink.
+fn fill_sources(holes: &[bool], fill: &[bool], w: usize, h: usize, amin: usize) -> Vec<(usize, usize)> {
+    const ROWS: usize = 32;
+    let parts: Vec<Vec<(usize, usize)>> = (0..h.div_ceil(ROWS))
+        .into_par_iter()
+        .map(|c| {
+            let mut out = Vec::new();
+            let mut comp: Vec<usize> = Vec::new();
+            for p in c * ROWS * w..((c + 1) * ROWS).min(h) * w {
+                if !fill[p] {
+                    continue;
+                }
+                // the hole of p (4-connected, fewer than amin pixels), done once: by the
+                // pixel that comes first in it
+                comp.clear();
+                comp.push(p);
+                let mut i = 0;
+                let mut first = true;
+                while i < comp.len() {
+                    let q = comp[i];
+                    i += 1;
+                    let (x, y) = (q % w, q / w);
+                    for r in [(x > 0).then(|| q - 1), (x + 1 < w).then(|| q + 1), (y > 0).then(|| q - w), (y + 1 < h).then(|| q + w)].into_iter().flatten() {
+                        if fill[r] && !comp.contains(&r) {
+                            if r < p {
+                                first = false;
+                            }
+                            comp.push(r);
+                        }
+                    }
+                }
+                if !first {
+                    continue;
+                }
+                let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+                for &q in &comp {
+                    let (x, y) = (q % w, q / w);
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+                let (wx0, wy0) = (x0.saturating_sub(amin), y0.saturating_sub(amin));
+                let (wx1, wy1) = ((x1 + amin).min(w), (y1 + amin).min(h));
+                let ww = wx1 - wx0;
+                let win: Vec<bool> = (wy0..wy1).flat_map(|y| holes[y * w + wx0..y * w + wx1].iter().copied()).collect();
+                let ft = feature_transform(&win, ww, wy1 - wy0);
+                for &q in &comp {
+                    let [fy, fx] = ft[(q / w - wy0) * ww + q % w - wx0];
+                    assert!(fy >= 0 && fx >= 0, "hole without ink nearby");
+                    out.push((q, (wy0 + fy as usize) * w + wx0 + fx as usize));
+                }
+            }
+            out
+        })
+        .collect();
+    parts.concat()
 }
 
 /// solid ring on hard edges, stray specks just outside removed (per channel bits)
 pub fn sharp_edges(tone: &[f32], bits: &mut [bool], w: usize, h: usize, dpi: f64) {
     let band = 2.2f64.max(MIN_DOT_MM * dpi / 25.4 + 0.4);
-    let ink: Vec<f32> = (0..w * h)
-        .map(|p| tone[p * 3].max(tone[p * 3 + 1]).max(tone[p * 3 + 2]))
-        .collect();
-    let s: Vec<bool> = ink.iter().map(|&v| v > 0.5).collect();
+    let ink: Vec<f32> = tone.par_chunks(3).map(|t| t[0].max(t[1]).max(t[2])).collect();
+    let s: Vec<bool> = ink.par_iter().map(|&v| v > 0.5).collect();
     let mx = max_filter(&ink, w, h, 5);
     let mn = min_filter(&ink, w, h, 5);
-    let hard: Vec<bool> = (0..w * h).map(|p| mx[p] - mn[p] > 0.45f32).collect();
-    let d_in = edt(&s, w, h);
-    let ns: Vec<bool> = s.iter().map(|&v| !v).collect();
-    let d_out = edt(&ns, w, h);
-    for p in 0..w * h {
-        if hard[p] && s[p] && d_in[p] <= band {
-            for c in 0..3 {
-                bits[p * 3 + c] = tone[p * 3 + c] > 0.5;
+    // only the distances up to `band` / 3 px matter, and only on hard edges: look for
+    // the nearest pixel of the other kind in that disc instead of two whole-image
+    // distance transforms (same test as `edt(..) <= r`, see `near_other`)
+    let (any_s, any_ns) = (s.par_iter().any(|&v| v), s.par_iter().any(|&v| !v));
+    let ring = disc(band);
+    let out = disc(3.0);
+    bits.par_chunks_mut(3 * w.max(1)).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let p = y * w + x;
+            if mx[p] - mn[p] <= 0.45f32 {
+                continue;
             }
-        } else if hard[p] && !s[p] && d_out[p] <= 3.0 {
-            for c in 0..3 {
-                bits[p * 3 + c] = false;
+            if s[p] {
+                if near_other(&s, w, h, x, y, true, any_ns, &ring, band) {
+                    for c in 0..3 {
+                        row[x * 3 + c] = tone[p * 3 + c] > 0.5;
+                    }
+                }
+            } else if near_other(&s, w, h, x, y, false, any_s, &out, 3.0) {
+                row[x * 3..x * 3 + 3].fill(false);
+            }
+        }
+    });
+}
+
+/// the offsets (dy, dx) within Euclidean distance `r` (as `edt` measures it), nearest
+/// first
+fn disc(r: f64) -> Vec<(i64, i64)> {
+    let k = r.floor() as i64;
+    let mut v: Vec<(i64, i64)> = (-k..=k).flat_map(|dy| (-k..=k).map(move |dx| (dy, dx))).filter(|&(dy, dx)| ((dy as f64) * (dy as f64) + (dx as f64) * (dx as f64)).sqrt() <= r).collect();
+    v.sort_by_key(|&(dy, dx)| dy * dy + dx * dx);
+    v
+}
+
+/// `edt(mask, ..)[p] <= r` for pixel (x, y) of the `this` kind in `s` (mask = pixels
+/// equal to `this`): is a pixel of the other kind within `r`? With no pixel of the
+/// other kind in the image scipy's transform points at (-1, 0), and so does this
+fn near_other(s: &[bool], w: usize, h: usize, x: usize, y: usize, this: bool, any_other: bool, disc: &[(i64, i64)], r: f64) -> bool {
+    if !any_other {
+        let (dy, dx) = ((-1 - y as i64) as f64, -(x as i64) as f64);
+        return (dy * dy + dx * dx).sqrt() <= r;
+    }
+    disc.iter().any(|&(dy, dx)| {
+        let (yy, xx) = (y as i64 + dy, x as i64 + dx);
+        yy >= 0 && xx >= 0 && (yy as usize) < h && (xx as usize) < w && s[yy as usize * w + xx as usize] != this
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filters::edt;
+
+    fn noise(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 40) as f32 / (1u64 << 24) as f32
+            })
+            .collect()
+    }
+
+    /// the fill sources of `clean` equal the whole-image feature transform, ties
+    /// included (random masks and regular patterns full of equal distances)
+    #[test]
+    fn fill_sources_equal_whole_image_transform() {
+        let mut masks: Vec<(Vec<bool>, usize, usize)> = Vec::new();
+        for &(w, h) in &[(5, 4), (40, 30), (128, 96), (301, 17), (17, 301)] {
+            for (i, d) in [0.2f32, 0.45, 0.6, 0.75].iter().enumerate() {
+                masks.push((noise(w * h, (w * 7 + h + i) as u64).iter().map(|&v| v < *d).collect(), w, h));
+            }
+            // single holes, 2 px holes and L shapes on a grid: every hole pixel has
+            // several equally near ink pixels
+            for step in [2usize, 3, 4] {
+                masks.push(((0..w * h).map(|p| (p % w) % step == 1 && (p / w) % step == 1).collect(), w, h));
+                masks.push(((0..w * h).map(|p| (p % w) % step != 0 && (p / w) % (step + 1) == 2).collect(), w, h));
+            }
+        }
+        for (holes, w, h) in masks {
+            for amin in [3u32, 4, 10, 39] {
+                let fill = small_components(&holes, w, h, amin);
+                if !holes.iter().any(|&v| !v) || !fill.iter().any(|&v| v) {
+                    continue;
+                }
+                let ft = feature_transform(&holes, w, h);
+                let mut got = fill_sources(&holes, &fill, w, h, amin as usize);
+                got.sort();
+                let want: Vec<(usize, usize)> = (0..w * h).filter(|&p| fill[p]).map(|p| (p, ft[p][0] as usize * w + ft[p][1] as usize)).collect();
+                assert_eq!(got, want, "{w}x{h} amin {amin}");
+            }
+        }
+    }
+
+    #[test]
+    fn interp_grid_equals_interp() {
+        let l = calib_curve(35.0, Shape::Bulat, 300.0, [22.5, 67.5, 22.5], Grid::Presisi);
+        let (xp, fp) = (&l.0, &l.1);
+        assert!(xp.iter().enumerate().all(|(k, &v)| v == k as f64 / 1024.0));
+        let mut xs: Vec<f64> = noise(200_000, 5).iter().map(|&v| v as f64).collect();
+        xs.extend((0..=4096).map(|k| k as f64 / 4096.0));
+        xs.extend([0.0, 1.0, -0.0, 1e-300, 1.0 - 1e-16, 0.5 + 1e-17, f32::EPSILON as f64]);
+        for x in xs {
+            assert_eq!(interp_grid(x, xp, fp).to_bits(), interp(x, xp, fp).to_bits(), "{x}");
+        }
+    }
+
+    /// `sharp_edges` with the disc search equals the two whole-image distance
+    /// transforms it replaces
+    #[test]
+    fn sharp_edges_equal_distance_transforms() {
+        for &(w, h) in &[(1, 1), (6, 5), (90, 70), (200, 41)] {
+            for (i, mode) in ["noise", "blobs", "solid", "empty"].iter().enumerate() {
+                let n = w * h;
+                let r = noise(n * 3, (n + i) as u64);
+                let tone: Vec<f32> = (0..n * 3)
+                    .map(|k| {
+                        let (x, y) = ((k / 3) % w, (k / 3) / w);
+                        match *mode {
+                            "noise" => r[k],
+                            "blobs" => if ((x / 7 + y / 5) % 3 == 0) ^ (r[k] < 0.1) { 0.9 } else { 0.05 + 0.4 * r[k] },
+                            "solid" => 0.6 + 0.4 * r[k],
+                            _ => 0.5 * r[k],
+                        }
+                    })
+                    .collect();
+                for dpi in [300.0, 600.0] {
+                    let bits0: Vec<bool> = noise(n * 3, n as u64 + 99).iter().map(|&v| v < 0.5).collect();
+                    let mut a = bits0.clone();
+                    sharp_edges(&tone, &mut a, w, h, dpi);
+                    // the whole-image version
+                    let mut b = bits0.clone();
+                    let band = 2.2f64.max(MIN_DOT_MM * dpi / 25.4 + 0.4);
+                    let ink: Vec<f32> = (0..n).map(|p| tone[p * 3].max(tone[p * 3 + 1]).max(tone[p * 3 + 2])).collect();
+                    let s: Vec<bool> = ink.iter().map(|&v| v > 0.5).collect();
+                    let mx = max_filter(&ink, w, h, 5);
+                    let mn = min_filter(&ink, w, h, 5);
+                    let d_in = edt(&s, w, h);
+                    let ns: Vec<bool> = s.iter().map(|&v| !v).collect();
+                    let d_out = edt(&ns, w, h);
+                    for p in 0..n {
+                        let hard = mx[p] - mn[p] > 0.45f32;
+                        if hard && s[p] && d_in[p] <= band {
+                            for c in 0..3 {
+                                b[p * 3 + c] = tone[p * 3 + c] > 0.5;
+                            }
+                        } else if hard && !s[p] && d_out[p] <= 3.0 {
+                            for c in 0..3 {
+                                b[p * 3 + c] = false;
+                            }
+                        }
+                    }
+                    assert_eq!(a, b, "{w}x{h} {mode} {dpi}");
+                }
             }
         }
     }

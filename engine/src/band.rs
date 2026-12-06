@@ -97,43 +97,55 @@ impl Resizer {
             None => (y0, y1),
         };
         let rows = sy1 - sy0;
-        // horizontal pass on the needed source rows, only the window columns
+        // source columns the window needs
+        let (sx0, sx1) = match &self.cx {
+            Some(cx) if ww > 0 => {
+                let lo = (x0..x1).map(|xx| cx.bounds[xx].0).min().unwrap_or(0);
+                let hi = (x0..x1).map(|xx| cx.bounds[xx].0 + cx.bounds[xx].1).max().unwrap_or(0);
+                (lo, hi.max(lo))
+            }
+            _ => (x0, x1),
+        };
+        // horizontal pass on the needed source rows, only the window columns (the
+        // premultiplied source values of a row once, then each output's taps in order)
         let mut hp = vec![0f32; rows * ww];
         hp.par_chunks_mut(ww.max(1)).enumerate().for_each(|(r, out)| {
             let row0 = (sy0 + r) * self.w;
+            let src: Vec<f32> = (sx0..sx1).map(|x| self.pm(c, row0 + x)).collect();
             match &self.cx {
                 Some(cx) => {
                     for (i, o) in out.iter_mut().enumerate() {
                         let xx = x0 + i;
                         let (xmin, xmax) = cx.bounds[xx];
-                        let k = &cx.k[xx * cx.ksize..];
+                        let k = &cx.k[xx * cx.ksize..xx * cx.ksize + xmax];
                         let mut ss = 0.0f64;
-                        for x in 0..xmax {
-                            ss += self.pm(c, row0 + x + xmin) as f64 * k[x];
+                        for (v, kx) in src[xmin - sx0..xmin - sx0 + xmax].iter().zip(k) {
+                            ss += *v as f64 * kx;
                         }
                         *o = ss as f32;
                     }
                 }
-                None => {
-                    for (i, o) in out.iter_mut().enumerate() {
-                        *o = self.pm(c, row0 + x0 + i);
-                    }
-                }
+                None => out.copy_from_slice(&src),
             }
         });
         match &self.cy {
             Some(cy) => {
+                // vertical pass row by row: one f64 sum per column, the taps added in
+                // the same order as one column at a time
                 let mut out = vec![0f32; ww * wh];
                 out.par_chunks_mut(ww.max(1)).enumerate().for_each(|(r, row)| {
                     let yy = y0 + r;
                     let (ymin, ymax) = cy.bounds[yy];
                     let k = &cy.k[yy * cy.ksize..];
-                    for (i, o) in row.iter_mut().enumerate() {
-                        let mut ss = 0.0f64;
-                        for y in 0..ymax {
-                            ss += hp[(y + ymin - sy0) * ww + i] as f64 * k[y];
+                    let mut acc = vec![0.0f64; ww];
+                    for (y, &ky) in k[..ymax].iter().enumerate() {
+                        let src = &hp[(y + ymin - sy0) * ww..(y + ymin - sy0 + 1) * ww];
+                        for (a, &v) in acc.iter_mut().zip(src) {
+                            *a += v as f64 * ky;
                         }
-                        *o = ss as f32;
+                    }
+                    for (o, a) in row.iter_mut().zip(&acc) {
+                        *o = *a as f32;
                     }
                 });
                 out
@@ -147,7 +159,7 @@ impl Resizer {
         let (ww, wh) = (x1 - x0, y1 - y0);
         let planes: Vec<Vec<f32>> = (0..4usize).into_par_iter().map(|c| self.plane(c, x0, y0, x1, y1)).collect();
         let n = ww * wh;
-        let a: Vec<f32> = planes[3].iter().map(|&v| v.clamp(0.0, 1.0)).collect();
+        let a: Vec<f32> = planes[3].par_iter().map(|&v| v.clamp(0.0, 1.0)).collect();
         let mut c = vec![0f32; n * 3];
         c.par_chunks_mut(3).enumerate().for_each(|(p, px)| {
             let d = a[p].max(1e-4);
@@ -308,25 +320,26 @@ pub fn pixel_checks(o: &[u8]) -> Checks {
 
 /// `pure` = false for true-colour output (Settings::pure_colours): colours not counted
 pub fn pixel_checks_for(o: &[u8], pure: bool) -> Checks {
-    let mut c = Checks {
-        semi: 0,
-        impure: 0,
-        tiny: 0,
-        hidden: 0,
-    };
-    for px in o.chunks_exact(4) {
-        let a = px[3];
-        if a != 0 && a != 255 {
-            c.semi += 1;
-        }
-        if pure && a == 255 && px[..3].iter().any(|&v| v != 0 && v != 255) {
-            c.impure += 1;
-        }
-        if a != 255 {
-            c.hidden += px[..3].iter().filter(|&&v| v != 0).count();
-        }
-    }
-    c
+    let (semi, impure, hidden) = o
+        .par_chunks(4 << 12)
+        .map(|part| {
+            let (mut semi, mut impure, mut hidden) = (0usize, 0usize, 0usize);
+            for px in part.chunks_exact(4) {
+                let a = px[3];
+                if a != 0 && a != 255 {
+                    semi += 1;
+                }
+                if pure && a == 255 && px[..3].iter().any(|&v| v != 0 && v != 255) {
+                    impure += 1;
+                }
+                if a != 255 {
+                    hidden += px[..3].iter().filter(|&&v| v != 0).count();
+                }
+            }
+            (semi, impure, hidden)
+        })
+        .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+    Checks { semi, impure, tiny: 0, hidden }
 }
 
 /// The print as 4 bits per pixel (R, G, B, A each 0 or 255): 1/8 of RGBA8. True-colour
@@ -406,12 +419,26 @@ impl Packed {
             self.data[p0..p0 + rgba.len()].copy_from_slice(rgba);
             return;
         }
-        let p0 = y0 * self.w;
-        for (i, px) in rgba.chunks_exact(4).enumerate() {
-            let p = p0 + i;
-            let v = (px[0] >> 7) | ((px[1] >> 7) << 1) | ((px[2] >> 7) << 2) | ((px[3] >> 7) << 3);
+        let nib = |px: &[u8]| (px[0] >> 7) | ((px[1] >> 7) << 1) | ((px[2] >> 7) << 2) | ((px[3] >> 7) << 3);
+        let (mut p, mut px) = (y0 * self.w, rgba);
+        // an odd start shares its byte with the pixel before it
+        if p & 1 == 1 && px.len() >= 4 {
             let b = &mut self.data[p >> 1];
-            *b = if p & 1 == 0 { (*b & 0xF0) | v } else { (*b & 0x0F) | (v << 4) };
+            *b = (*b & 0x0F) | (nib(&px[..4]) << 4);
+            p += 1;
+            px = &px[4..];
+        }
+        let pairs = px.len() / 8;
+        if pairs > 0 {
+            self.data[p >> 1..(p >> 1) + pairs].par_iter_mut().zip(px[..pairs * 8].par_chunks(8)).for_each(|(b, two)| {
+                *b = nib(&two[..4]) | (nib(&two[4..]) << 4);
+            });
+        }
+        if px.len() % 8 >= 4 {
+            let q = p + pairs * 2;
+            let v = nib(&px[pairs * 8..]);
+            let b = &mut self.data[q >> 1];
+            *b = (*b & 0xF0) | v;
         }
     }
 
@@ -528,6 +555,8 @@ pub struct Overview {
     pub h: usize,
     pw: usize,
     ph: usize,
+    /// overview column of each print column
+    ox: Vec<u32>,
     acc: Vec<[u32; 5]>, // n, opaque, sum r, sum g, sum b (0..255 over opaque pixels)
 }
 
@@ -542,41 +571,53 @@ impl Overview {
             h,
             pw,
             ph,
+            ox: (0..pw).map(|x| (x * w / pw).min(w - 1) as u32).collect(),
             acc: vec![[0; 5]; w * h],
         }
     }
 
+    /// add print rows y0.. (RGBA8); overview rows in parallel, each from its own print rows
     pub fn add_rows(&mut self, y0: usize, rgba: &[u8]) {
-        let pw = self.pw;
-        for (r, row) in rgba.chunks_exact(pw * 4).enumerate() {
-            let y = y0 + r;
-            let oy = (y * self.h / self.ph).min(self.h - 1);
-            for x in 0..pw {
-                let ox = (x * self.w / pw).min(self.w - 1);
-                let px = &row[x * 4..x * 4 + 4];
-                let a = &mut self.acc[oy * self.w + ox];
-                a[0] += 1;
-                if px[3] != 0 {
-                    a[1] += 1;
-                    // real values: true-colour output (halftone only on fades) is not 0/255
-                    a[2] += px[0] as u32;
-                    a[3] += px[1] as u32;
-                    a[4] += px[2] as u32;
+        let (pw, w, h, ph) = (self.pw, self.w, self.h, self.ph);
+        let n = rgba.len() / (pw * 4).max(1);
+        if n == 0 {
+            return;
+        }
+        let oy = |y: usize| (y * h / ph).min(h - 1);
+        let (oy0, oy1) = (oy(y0), oy(y0 + n - 1));
+        let ox = &self.ox;
+        self.acc[oy0 * w..(oy1 + 1) * w].par_chunks_mut(w).enumerate().for_each(|(i, cells)| {
+            for (r, row) in rgba.chunks_exact(pw * 4).enumerate() {
+                if oy(y0 + r) != oy0 + i {
+                    continue;
+                }
+                for (px, &cx) in row.chunks_exact(4).zip(ox) {
+                    let a = &mut cells[cx as usize];
+                    a[0] += 1;
+                    if px[3] != 0 {
+                        a[1] += 1;
+                        // real values: true-colour output (halftone only on fades) is not 0/255
+                        a[2] += px[0] as u32;
+                        a[3] += px[1] as u32;
+                        a[4] += px[2] as u32;
+                    }
                 }
             }
-        }
+        });
     }
 
     pub fn rgba(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.w * self.h * 4];
-        for (i, a) in self.acc.iter().enumerate() {
-            if a[0] > 0 && a[1] > 0 {
-                out[i * 4] = ((a[2] + a[1] / 2) / a[1]) as u8;
-                out[i * 4 + 1] = ((a[3] + a[1] / 2) / a[1]) as u8;
-                out[i * 4 + 2] = ((a[4] + a[1] / 2) / a[1]) as u8;
-                out[i * 4 + 3] = ((a[1] * 255 + a[0] / 2) / a[0]) as u8;
+        out.par_chunks_mut(self.w * 4).zip(self.acc.par_chunks(self.w)).for_each(|(o, acc)| {
+            for (o, a) in o.chunks_exact_mut(4).zip(acc) {
+                if a[0] > 0 && a[1] > 0 {
+                    o[0] = ((a[2] + a[1] / 2) / a[1]) as u8;
+                    o[1] = ((a[3] + a[1] / 2) / a[1]) as u8;
+                    o[2] = ((a[4] + a[1] / 2) / a[1]) as u8;
+                    o[3] = ((a[1] * 255 + a[0] / 2) / a[0]) as u8;
+                }
             }
-        }
+        });
         out
     }
 }

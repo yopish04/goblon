@@ -36,11 +36,13 @@
 //! independent) and interlock (half of the colours on the inverted screen: their dots
 //! sit between the others instead of on them).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::dtf::{channel_at, minarea_px, mindot_px};
-use crate::filters::{label, max_filter, min_filter};
+use crate::filters::{label, max_filter, min_filter, small_components};
 use crate::render::{Settings, Shirt};
 use crate::screen::{choose_grid, Shape};
 use crate::Prepared;
@@ -1237,13 +1239,13 @@ impl Exact {
 
     fn build(p: &Prepared, alpha: &[f32], m: &Model, lut: &Lut) -> Exact {
         let vars = lut.vars;
-        let mut used = vec![false; 1 << 21];
-        for q in 0..p.w * p.h {
+        let used: Vec<AtomicBool> = (0..1usize << 21).into_par_iter().map(|_| AtomicBool::new(false)).collect();
+        (0..p.w * p.h).into_par_iter().for_each(|q| {
             if alpha[q] > 0.0 {
-                used[Exact::key([p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]])] = true;
+                used[Exact::key([p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]])].store(true, Ordering::Relaxed);
             }
-        }
-        let keys: Vec<usize> = (0..1usize << 21).filter(|&k| used[k]).collect();
+        });
+        let keys: Vec<usize> = (0..1usize << 21).into_par_iter().filter(|&k| used[k].load(Ordering::Relaxed)).collect();
         let sols: Vec<Vec<f32>> = keys
             .par_iter()
             .map(|&k| {
@@ -2052,11 +2054,11 @@ fn coverages(p: &Prepared, alpha: &[f32], solid: Option<&Vec<f32>>, m: &Model, u
             })
             .collect(),
     };
-    for (y, r) in rows.iter().enumerate() {
-        for (f, c) in cov.iter_mut().enumerate() {
+    cov.par_iter_mut().enumerate().for_each(|(f, c)| {
+        for (y, r) in rows.iter().enumerate() {
             c[y * w..(y + 1) * w].copy_from_slice(&r[f * w..(f + 1) * w]);
         }
-    }
+    });
     cov
 }
 
@@ -2244,16 +2246,17 @@ fn cap_gradients(cov: &mut [Vec<u8>], p: &Prepared, alpha: &[f32], flat: Option<
 /// ink islands and holes smaller than the printable minimum (0.15 mm) removed / filled
 fn clean_bits(b: &mut [bool], w: usize, h: usize, dpi: f64) {
     let amin = minarea_px(dpi);
-    let (lab, sizes) = label(b, w, h);
-    b.par_iter_mut().zip(lab.par_iter()).for_each(|(v, &l)| {
-        if *v && l != 0 && sizes[l as usize] < amin {
+    let tiny = small_components(b, w, h, amin);
+    b.par_iter_mut().zip(tiny.par_iter()).for_each(|(v, &t)| {
+        if t {
             *v = false;
         }
     });
-    let holes: Vec<bool> = b.iter().map(|v| !v).collect();
-    let (hl, hs) = label(&holes, w, h);
-    b.par_iter_mut().zip(hl.par_iter()).for_each(|(v, &l)| {
-        if !*v && l != 0 && hs[l as usize] < amin {
+    drop(tiny);
+    let holes: Vec<bool> = b.par_iter().map(|v| !v).collect();
+    let fill = small_components(&holes, w, h, amin);
+    b.par_iter_mut().zip(fill.par_iter()).for_each(|(v, &f)| {
+        if f {
             *v = true;
         }
     });

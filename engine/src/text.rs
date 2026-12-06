@@ -18,6 +18,8 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
+use rayon::prelude::*;
+use tract_linalg::multithread::{multithread_tract_scope, Executor};
 use tract_onnx::prelude::*;
 
 use crate::io::Rgba8;
@@ -99,29 +101,42 @@ fn probability(img: &Rgba8, side: usize, grow: f64) -> Result<(Vec<f32>, usize, 
     // exactly like PaddleOCR: the BGR image with mean / std listed in that order
     let mean = [0.485f32, 0.456, 0.406];
     let std = [0.229f32, 0.224, 0.225];
-    let mut x = tract_ndarray::Array4::<f32>::zeros((1, 3, side, side));
-    for dy in 0..dh {
-        let (y0, y1) = (dy * h / dh, ((dy + 1) * h / dh).max(dy * h / dh + 1));
-        for dx in 0..dw {
-            let (x0, x1) = (dx * w / dw, ((dx + 1) * w / dw).max(dx * w / dw + 1));
-            let mut s = [0f32; 3];
-            for yy in y0..y1 {
-                for xx in x0..x1 {
-                    let p = &img.px[(yy * w + xx) * 4..][..4];
-                    let a = if img.has_alpha { p[3] as f32 / 255.0 } else { 1.0 };
-                    for c in 0..3 {
-                        s[c] += p[c] as f32 / 255.0 * a + 0.5 * (1.0 - a);
+    // detector pixels row by row in parallel, then laid out as planes (B, G, R)
+    let px: Vec<[f32; 3]> = (0..dh)
+        .into_par_iter()
+        .flat_map_iter(|dy| {
+            let (y0, y1) = (dy * h / dh, ((dy + 1) * h / dh).max(dy * h / dh + 1));
+            (0..dw).map(move |dx| {
+                let (x0, x1) = (dx * w / dw, ((dx + 1) * w / dw).max(dx * w / dw + 1));
+                let mut s = [0f32; 3];
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        let p = &img.px[(yy * w + xx) * 4..][..4];
+                        let a = if img.has_alpha { p[3] as f32 / 255.0 } else { 1.0 };
+                        for c in 0..3 {
+                            s[c] += p[c] as f32 / 255.0 * a + 0.5 * (1.0 - a);
+                        }
                     }
                 }
-            }
-            let n = ((y1 - y0) * (x1 - x0)) as f32;
-            for c in 0..3 {
+                let n = ((y1 - y0) * (x1 - x0)) as f32;
                 // channel 0 = blue
-                x[[0, c, dy, dx]] = (s[2 - c] / n - mean[c]) / std[c];
+                [0, 1, 2].map(|c| (s[2 - c] / n - mean[c]) / std[c])
+            })
+        })
+        .collect();
+    let mut planes = vec![0f32; 3 * side * side];
+    planes.par_chunks_mut(side).enumerate().for_each(|(r, row)| {
+        let (c, dy) = (r / side, r % side);
+        if dy < dh {
+            for (o, v) in row.iter_mut().zip(&px[dy * dw..(dy + 1) * dw]) {
+                *o = v[c];
             }
         }
-    }
-    let out = model(side)?.run(tvec!(Tensor::from(x).into())).map_err(|e| anyhow!("deteksi teks gagal: {e:#}"))?;
+    });
+    let x = tract_ndarray::Array4::from_shape_vec((1, 3, side, side), planes).map_err(|e| anyhow!("{e}"))?;
+    let m = model(side)?;
+    // the network on all cores (work split by output blocks: the same sums, the same result)
+    let out = multithread_tract_scope(Executor::RayonGlobal, || m.run(tvec!(Tensor::from(x).into()))).map_err(|e| anyhow!("deteksi teks gagal: {e:#}"))?;
     let prob = out[0].to_plain_array_view::<f32>().map_err(|e| anyhow!("{e:#}"))?;
     Ok(((0..dh).flat_map(|y| (0..dw).map(move |x| (y, x))).map(|(y, x)| prob[[0, 0, y, x]]).collect(), dw, dh))
 }
@@ -398,19 +413,19 @@ pub fn solid_mask(map: &TextMap, rgb: &[f32], alpha: &[f32], w: usize, h: usize)
         }
     }
     // anti-aliased letter edges: one pixel around the letters (opaque, in a word region)
-    let core: Vec<bool> = out.iter().map(|&v| v > 0.0).collect();
-    for y in 0..h {
-        for x in 0..w {
+    let core: Vec<bool> = out.par_iter().map(|&v| v > 0.0).collect();
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
             let i = y * w + x;
             if core[i] || alpha[i] < 0.5 || map.label[cell(x, y)] == 0 {
                 continue;
             }
             let nb = (x > 0 && core[i - 1]) || (x + 1 < w && core[i + 1]) || (y > 0 && core[i - w]) || (y + 1 < h && core[i + w]);
             if nb {
-                out[i] = 1.0;
+                *o = 1.0;
             }
         }
-    }
+    });
     out
 }
 

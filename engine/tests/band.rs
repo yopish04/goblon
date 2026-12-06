@@ -231,6 +231,103 @@ fn overview_keeps_true_colours() {
     }
 }
 
+/// the overview filled band by band (any cut) equals the plain box average of the
+/// whole print (straight alpha, n / opaque sums per overview pixel)
+#[test]
+fn overview_bands_equal_plain_average() {
+    let mut seed = 0x2545_f491_u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for &(w, h, max) in &[(1usize, 1usize, 4usize), (7, 300, 16), (300, 7, 16), (257, 131, 33), (64, 64, 64), (500, 377, 2048)] {
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|_| {
+                let v = next();
+                let a = if v % 3 == 0 { 0 } else { 255 };
+                [(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, a]
+            })
+            .collect();
+        let mut ov = studiozea_engine::band::Overview::new(w, h, max);
+        let (ow, oh) = (ov.w, ov.h);
+        // reference: the per-pixel mapping of the overview
+        let mut acc = vec![[0u32; 5]; ow * oh];
+        for y in 0..h {
+            for x in 0..w {
+                let px = &rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                let a = &mut acc[(y * oh / h).min(oh - 1) * ow + (x * ow / w).min(ow - 1)];
+                a[0] += 1;
+                if px[3] != 0 {
+                    a[1] += 1;
+                    a[2] += px[0] as u32;
+                    a[3] += px[1] as u32;
+                    a[4] += px[2] as u32;
+                }
+            }
+        }
+        let mut want = vec![0u8; ow * oh * 4];
+        for (i, a) in acc.iter().enumerate() {
+            if a[0] > 0 && a[1] > 0 {
+                want[i * 4] = ((a[2] + a[1] / 2) / a[1]) as u8;
+                want[i * 4 + 1] = ((a[3] + a[1] / 2) / a[1]) as u8;
+                want[i * 4 + 2] = ((a[4] + a[1] / 2) / a[1]) as u8;
+                want[i * 4 + 3] = ((a[1] * 255 + a[0] / 2) / a[0]) as u8;
+            }
+        }
+        // bands of uneven heights, in a shuffled order
+        let mut cuts = vec![0usize];
+        while *cuts.last().unwrap() < h {
+            let c = *cuts.last().unwrap() + 1 + next() as usize % 37;
+            cuts.push(c.min(h));
+        }
+        let mut bands: Vec<(usize, usize)> = cuts.windows(2).map(|c| (c[0], c[1])).collect();
+        for i in (1..bands.len()).rev() {
+            bands.swap(i, next() as usize % (i + 1));
+        }
+        for (y0, y1) in bands {
+            ov.add_rows(y0, &rgba[y0 * w * 4..y1 * w * 4]);
+        }
+        assert_eq!(ov.rgba(), want, "{w}x{h} max {max}");
+    }
+}
+
+/// 4-bit storage: rows put in bands of any height (odd widths: bands starting inside a
+/// byte) read back exactly; neighbours of a band are never touched
+#[test]
+fn packed_rows_round_trip() {
+    use studiozea_engine::band::Packed;
+    let mut seed = 0x9e37_79b9_u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for &(w, h) in &[(1usize, 1usize), (1, 9), (3, 5), (7, 13), (8, 8), (13, 31), (64, 3), (101, 57)] {
+        let rgba: Vec<u8> = (0..w * h * 4).map(|_| if next() % 2 == 0 { 0 } else { 255 }).collect();
+        let mut cuts = vec![0usize];
+        while *cuts.last().unwrap() < h {
+            let c = *cuts.last().unwrap() + 1 + next() as usize % 5;
+            cuts.push(c.min(h));
+        }
+        let mut bands: Vec<(usize, usize)> = cuts.windows(2).map(|c| (c[0], c[1])).collect();
+        for i in (1..bands.len()).rev() {
+            bands.swap(i, next() as usize % (i + 1));
+        }
+        let mut p = Packed::new(w, h);
+        for (y0, y1) in bands {
+            p.put_rows(y0, &rgba[y0 * w * 4..y1 * w * 4]);
+        }
+        assert_eq!(p.rows(0, h), rgba, "{w}x{h}");
+        // a new row between finished neighbours changes only that row
+        let mid = h / 2;
+        let mut want = rgba.clone();
+        for v in &mut want[mid * w * 4..(mid + 1) * w * 4] {
+            *v = 255 - *v;
+        }
+        p.put_rows(mid, &want[mid * w * 4..(mid + 1) * w * 4]);
+        assert_eq!(p.rows(0, h), want, "{w}x{h} row {mid} again");
+    }
+}
+
 #[test]
 fn flat_background_colour() {
     use studiozea_engine::{bg::flat_background, io::Rgba8};

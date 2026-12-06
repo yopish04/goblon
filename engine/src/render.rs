@@ -5,9 +5,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::distress;
-use crate::dtf::{bayer_bits_at, calibrate, channel_at, clean, ed_bits_at, fm_bits_at, interlock_snap, safe_zone, sharp_edges};
+use crate::dtf::{bayer_bits_at, calib_curve, calibrate, channel_at, clean, ed_bits_at, fm_bits_at, interlock_snap, interp_grid, safe_zone, sharp_edges};
 use crate::noise::{green_noise, Grain};
-use crate::screen::{choose_grid, Grid, Shape};
+use crate::screen::{choose_grid, threshold_tile, Grid, Shape};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "type", content = "rgb")]
@@ -237,7 +237,7 @@ fn screen1(t: &[f32], w: usize, h: usize, ox: usize, oy: usize, s: &Settings, an
 }
 
 fn plane(rgb: &[f32], c: usize) -> Vec<f32> {
-    rgb.iter().skip(c).step_by(3).copied().collect()
+    rgb.par_chunks(3).map(|px| px[c]).collect()
 }
 
 /// screen 3 interleaved channels -> interleaved bits ((ox, oy) = window origin)
@@ -251,35 +251,51 @@ fn screen3(
     ang: [f64; 3],
 ) -> Vec<bool> {
     let grid = s.grid();
-    let planes: Vec<Vec<bool>> = (0..3)
-        .map(|c| {
-            let t = plane(tone, c);
-            match s.pattern {
-                Pattern::Am => {
-                    let t = if s.calibrate {
-                        calibrate(&t, s.lpi, s.shape, s.dpi, ang, grid)
-                    } else {
-                        t
-                    };
-                    channel_at(&t, w, h, ox, oy, s.dpi, s.lpi, ang[c], s.shape, grid, s.hybrid)
+    // the shared tables first (computed once and cached), so the channels running in
+    // parallel below do not all build the same table on the first band
+    if matches!(s.pattern, Pattern::Am | Pattern::Interlock) {
+        if s.calibrate {
+            calib_curve(s.lpi, s.shape, s.dpi, ang, grid);
+        }
+        for c in 0..3 {
+            if !ang[..c].contains(&ang[c]) {
+                threshold_tile(s.dpi, s.lpi, ang[c], s.shape, grid);
+                if s.hybrid || s.pattern == Pattern::Interlock {
+                    safe_zone(s.dpi, s.lpi, ang[c], s.shape, grid);
                 }
-                Pattern::Fm => fm_bits_at(&t, w, h, s.dpi, ox, oy),
-                Pattern::Grain(g) => {
-                    let tile = green_noise(g);
-                    (0..w * h)
-                        .map(|p| t[p] > tile.at(p % w + ox, p / w + oy))
-                        .collect()
-                }
-                Pattern::Bayer | Pattern::Difusi | Pattern::Interlock => screen1(&t, w, h, ox, oy, s, ang[c], ang),
             }
+        }
+    }
+    let planes: Vec<Vec<bool>> = (0..3)
+        .into_par_iter()
+        .map(|c| match s.pattern {
+            Pattern::Am => {
+                // the channel's tone, calibrated on the way (as `calibrate`)
+                let t: Vec<f32> = if s.calibrate {
+                    let l = calib_curve(s.lpi, s.shape, s.dpi, ang, grid);
+                    tone.par_chunks(3).map(|px| interp_grid(px[c] as f64, &l.0, &l.1) as f32).collect()
+                } else {
+                    plane(tone, c)
+                };
+                channel_at(&t, w, h, ox, oy, s.dpi, s.lpi, ang[c], s.shape, grid, s.hybrid)
+            }
+            Pattern::Fm => fm_bits_at(&plane(tone, c), w, h, s.dpi, ox, oy),
+            Pattern::Grain(g) => {
+                let tile = green_noise(g);
+                (0..w * h)
+                    .into_par_iter()
+                    .map(|p| tone[p * 3 + c] > tile.at(p % w + ox, p / w + oy))
+                    .collect()
+            }
+            Pattern::Bayer | Pattern::Difusi | Pattern::Interlock => screen1(&plane(tone, c), w, h, ox, oy, s, ang[c], ang),
         })
         .collect();
     let mut out = vec![false; w * h * 3];
-    for p in 0..w * h {
+    out.par_chunks_mut(3).enumerate().for_each(|(p, o)| {
         for c in 0..3 {
-            out[p * 3 + c] = planes[c][p];
+            o[c] = planes[c][p];
         }
-    }
+    });
     out
 }
 
@@ -415,15 +431,15 @@ fn screen_cov(cov: &[f32], w: usize, h: usize, ox: usize, oy: usize, s: &Setting
         Pattern::Fm => fm_bits_at(cov, w, h, s.dpi, ox, oy),
         Pattern::Grain(g) => {
             let tile = green_noise(g);
-            (0..n).map(|p| cov[p] > tile.at(p % w + ox, p / w + oy)).collect()
+            (0..n).into_par_iter().map(|p| cov[p] > tile.at(p % w + ox, p / w + oy)).collect()
         }
         Pattern::Bayer | Pattern::Difusi | Pattern::Interlock => screen1(cov, w, h, ox, oy, s, ang, [ang; 3]),
     };
     if s.edges {
-        let tone3: Vec<f32> = cov.iter().flat_map(|&v| [v; 3]).collect();
-        let mut b3: Vec<bool> = b.iter().flat_map(|&v| [v; 3]).collect();
+        let tone3: Vec<f32> = cov.par_iter().flat_map_iter(|&v| [v; 3]).collect();
+        let mut b3: Vec<bool> = b.par_iter().flat_map_iter(|&v| [v; 3]).collect();
         sharp_edges(&tone3, &mut b3, w, h, s.dpi);
-        b = b3.chunks_exact(3).map(|x| x[0] || x[1] || x[2]).collect();
+        b = b3.par_chunks_exact(3).map(|x| x[0] || x[1] || x[2]).collect();
     }
     b
 }
@@ -631,15 +647,15 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
     let n = w * h;
     match s.shirt {
         Shirt::Hitam => {
-            let mut tone: Vec<f32> = (0..n * 3).map(|i| c[i] * a[i / 3]).collect();
-            for p in 0..n {
-                let m = tone[p * 3].max(tone[p * 3 + 1]).max(tone[p * 3 + 2]);
-                if m < s.clip {
-                    tone[p * 3] = 0.0;
-                    tone[p * 3 + 1] = 0.0;
-                    tone[p * 3 + 2] = 0.0;
+            let mut tone = vec![0f32; n * 3];
+            tone.par_chunks_mut(3).enumerate().for_each(|(p, t)| {
+                for ch in 0..3 {
+                    t[ch] = c[p * 3 + ch] * a[p];
                 }
-            }
+                if t[0].max(t[1]).max(t[2]) < s.clip {
+                    t.fill(0.0);
+                }
+            });
             let mut b = screen3(&tone, w, h, ox, oy, s, ang);
             if s.edges {
                 sharp_edges(&tone, &mut b, w, h, s.dpi);
@@ -654,57 +670,60 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
         }
         Shirt::Putih | Shirt::Warna(_) => {
             let coloured = matches!(s.shirt, Shirt::Warna(_));
-            let mut ink: Vec<f32> = (0..n * 3)
-                .map(|i| {
-                    if coloured {
-                        (1.0 - c[i]) * 1.0
-                    } else {
-                        (1.0 - c[i]) * a[i / 3]
-                    }
-                })
-                .collect();
-            for p in 0..n {
-                let m = ink[p * 3].max(ink[p * 3 + 1]).max(ink[p * 3 + 2]);
-                if m < s.clip {
-                    ink[p * 3] = 0.0;
-                    ink[p * 3 + 1] = 0.0;
-                    ink[p * 3 + 2] = 0.0;
+            // ink per channel (clipped), the K share and what is left for C, M, Y
+            let mut kk = vec![0f32; n];
+            let mut inkp = vec![0f32; n * 3];
+            inkp.par_chunks_mut(3).zip(kk.par_iter_mut()).enumerate().for_each(|(p, (ip, kp))| {
+                let mut ink = [0f32; 3];
+                for ch in 0..3 {
+                    let i = p * 3 + ch;
+                    ink[ch] = if coloured { (1.0 - c[i]) * 1.0 } else { (1.0 - c[i]) * a[p] };
                 }
-            }
-            let mn: Vec<f32> = (0..n)
-                .map(|p| ink[p * 3].min(ink[p * 3 + 1]).min(ink[p * 3 + 2]))
-                .collect();
-            let kk: Vec<f32> = match s.k {
-                KMode::Off => vec![0.0; n],
-                KMode::Gcr => mn.iter().map(|&m| s.gcr * m).collect(),
-                KMode::Garis => mn.iter().map(|&m| if m > 0.9 { m } else { 0.0 }).collect(),
-            };
-            let inkp: Vec<f32> = (0..n * 3)
-                .map(|i| {
-                    let k = kk[i / 3];
-                    let v = (ink[i] - k) / (1.0 - k).max(1e-3);
-                    v.clamp(0.0, 1.0)
-                })
-                .collect();
-            let mut b = screen3(&inkp, w, h, ox, oy, s, ang);
+                if ink[0].max(ink[1]).max(ink[2]) < s.clip {
+                    ink = [0.0; 3];
+                }
+                let m = ink[0].min(ink[1]).min(ink[2]);
+                let k = match s.k {
+                    KMode::Off => 0.0,
+                    KMode::Gcr => s.gcr * m,
+                    KMode::Garis => {
+                        if m > 0.9 {
+                            m
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                *kp = k;
+                for ch in 0..3 {
+                    let v = (ink[ch] - k) / (1.0 - k).max(1e-3);
+                    ip[ch] = v.clamp(0.0, 1.0);
+                }
+            });
+            let (mut b, kb) = rayon::join(
+                || screen3(&inkp, w, h, ox, oy, s, ang),
+                || -> Vec<bool> {
+                    if s.k != KMode::Off {
+                        let grid = s.grid();
+                        let kt = if s.calibrate {
+                            calibrate(&kk, s.lpi, s.shape, s.dpi, [45.0; 3], grid)
+                        } else {
+                            kk.clone()
+                        };
+                        channel_at(&kt, w, h, ox, oy, s.dpi, s.lpi, 45.0, s.shape, grid, s.hybrid)
+                    } else {
+                        vec![false; n]
+                    }
+                },
+            );
             if s.edges {
                 sharp_edges(&inkp, &mut b, w, h, s.dpi);
             }
-            let kb: Vec<bool> = if s.k != KMode::Off {
-                let grid = s.grid();
-                let kt = if s.calibrate {
-                    calibrate(&kk, s.lpi, s.shape, s.dpi, [45.0; 3], grid)
-                } else {
-                    kk.clone()
-                };
-                channel_at(&kt, w, h, ox, oy, s.dpi, s.lpi, 45.0, s.shape, grid, s.hybrid)
-            } else {
-                vec![false; n]
-            };
             let alpha: Vec<bool> = match s.shirt {
                 Shirt::Warna(sh) => {
                     let op: Vec<f32> = if s.knockout > 0.0 {
                         (0..n)
+                            .into_par_iter()
                             .map(|p| {
                                 let dr = c[p * 3] - sh[0];
                                 let dg = c[p * 3 + 1] - sh[1];
@@ -719,6 +738,7 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
                     fm_bits_at(&op, w, h, s.dpi, ox, oy)
                 }
                 _ => (0..n)
+                    .into_par_iter()
                     .map(|p| b[p * 3] || b[p * 3 + 1] || b[p * 3 + 2] || kb[p])
                     .collect(),
             };
