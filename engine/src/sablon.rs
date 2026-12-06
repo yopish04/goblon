@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::dtf::{channel_at, minarea_px, mindot_px};
-use crate::filters::{label, max_filter, min_filter, small_components};
+use crate::dtf::{calibrate_cells, cell_dither, channel_at, clean_bits, minarea_px, mindot_px, printable_zone};
+use crate::filters::{label, max_filter, min_filter};
 use crate::render::{Settings, Shirt};
 use crate::screen::{choose_grid, Shape};
 use crate::Prepared;
@@ -493,6 +493,10 @@ struct Model {
     white_free: bool,
     /// index of the highlight white ink, if any
     hl: Option<usize>,
+    /// with `white_free`: the two white films share their screen, so the highlight's
+    /// dots sit on the base's (the precise tone; else the highlight counts as falling
+    /// independently of the base, as the films never print it)
+    whites_nested: bool,
     /// smallest coverage that prints (smaller dots are cleaned from the film): the
     /// model counts less as nothing, so the solver picks mixes that really print
     cmin: f32,
@@ -513,6 +517,7 @@ impl Model {
             ink_cost: 2e-5,
             white_free: false,
             hl: None,
+            whites_nested: false,
             cmin: 0.0,
             gray: false,
         }
@@ -641,6 +646,9 @@ impl Model {
     /// else `mix`
     #[inline]
     fn avg(&self, u: f32, c: &[f32]) -> [f32; 3] {
+        if self.white_free && self.whites_nested {
+            return self.avg_whites(u, c);
+        }
         if self.dot_on_dot && self.white_free {
             // white films on their own screen: the base dots fall independently of
             // the colour stack (exact average over base on / off); the highlight is
@@ -663,6 +671,46 @@ impl Model {
         } else {
             self.mix(u, c)
         }
+    }
+
+    /// `avg` with the white films (underbase, highlight white) on a screen of their own,
+    /// dot on dot with each other and independent of the colours: over the white
+    /// screen's thresholds base and highlight are on or off, and in each part the colours
+    /// print as they do among themselves (one screen: `mix_dot`, else independent). The
+    /// highlight is the last layer, and a layer is affine in what is below, so it applies
+    /// to the colours' average of that part exactly
+    fn avg_whites(&self, u: f32, c: &[f32]) -> [f32; 3] {
+        let uu = if self.base.is_some() { self.eff(u) } else { 0.0 };
+        let hh = self.hl.map_or(0.0, |k| self.eff(c[k]));
+        let mut bp = [uu, hh, 1.0];
+        bp.sort_by(|a, b| a.total_cmp(b));
+        let mut acc = [0f32; 3];
+        let mut a = 0f32;
+        for b in bp {
+            if b <= a {
+                continue;
+            }
+            let t = 0.5 * (a + b);
+            let (base_on, hl_on) = (uu > t, hh > t);
+            let mut col = if self.dot_on_dot {
+                self.mix_dot_with(u, Some(base_on), c, self.hl)
+            } else {
+                self.print(|k| match k {
+                    None => base_on as u8 as f32,
+                    Some(k) if Some(k) == self.hl => 0.0,
+                    Some(k) => self.eff(c[k]),
+                })
+            };
+            if let (true, Some(k)) = (hl_on, self.hl) {
+                let (ink, op) = self.inks[k];
+                Model::layer(&mut col, ink, 1.0, op);
+            }
+            for ch in 0..3 {
+                acc[ch] += (b - a) * col[ch];
+            }
+            a = b;
+        }
+        acc
     }
 
     /// printed colour (linear) for underbase coverage `u` and ink coverages `c`, the
@@ -1272,6 +1320,158 @@ impl Exact {
     }
 }
 
+/// golden-section minimum of `f` on [0, 1] (the ends included)
+fn golden01(mut f: impl FnMut(f32) -> f32) -> f32 {
+    const R: f32 = 0.618_034;
+    let (mut lo, mut hi) = (0f32, 1f32);
+    let (mut c1, mut c2) = (hi - R * (hi - lo), lo + R * (hi - lo));
+    let (mut f1, mut f2) = (f(c1), f(c2));
+    for _ in 0..18 {
+        if f1 < f2 {
+            hi = c2;
+            c2 = c1;
+            f2 = f1;
+            c1 = hi - R * (hi - lo);
+            f1 = f(c1);
+        } else {
+            lo = c1;
+            c1 = c2;
+            f1 = f2;
+            c2 = lo + R * (hi - lo);
+            f2 = f(c2);
+        }
+    }
+    let mid = 0.5 * (lo + hi);
+    let mut best = (f(mid), mid);
+    for q in [0.0, 1.0] {
+        let v = f(q);
+        if v < best.0 {
+            best = (v, q);
+        }
+    }
+    best.1
+}
+
+/// the precise tone's coverage scales of a design colour `c` (sRGB) at opacity `a`, for
+/// the white films (underbase, highlight white) and for the colour inks, given the
+/// colour's coverages `x` (underbase first). The print should be the design over the
+/// shirt as the screen shows it, blended on sRGB values like the design program and the
+/// source image: 50 % white on a black shirt is sRGB 128, i.e. ~21 % white dots, while
+/// 50 % dots look like sRGB 188 (a fade or soft edge printed much lighter than
+/// designed). One screen (dot on dot): the coverages times q print the light mix of q of
+/// the colour and 1 - q bare shirt, so one scale is exact. Otherwise (rosette, white
+/// films on their own angle) the white dots fall independently of the colours' and would
+/// peek out as white specks in a fade on a dark shirt: the whites get their own scale
+/// (they fall off faster, as in hand separations), both found with the print model
+fn fade_scales(m: &Model, sh: [f32; 3], c: [f32; 3], a: f32, x: &[f32]) -> [f32; 2] {
+    if a >= 1.0 {
+        return [1.0; 2];
+    }
+    if a <= 0.0 {
+        return [0.0; 2];
+    }
+    let t = m.target([0, 1, 2].map(|ch| a * c[ch] + (1.0 - a) * sh[ch]));
+    let s = m.shirt;
+    let pr = m.avg(x[0], &x[1..]);
+    let d = [pr[0] - s[0], pr[1] - s[1], pr[2] - s[2]];
+    let q = golden01(|q| m.diff2(oklab([s[0] + q * d[0], s[1] + q * d[1], s[2] + q * d[2]]), t));
+    if m.dot_on_dot && !m.white_free {
+        return [q; 2];
+    }
+    let mut y = x.to_vec();
+    let e = |y: &mut Vec<f32>, qw: f32, qi: f32| {
+        y[0] = qw * x[0];
+        for k in 0..x.len() - 1 {
+            y[1 + k] = if Some(k) == m.hl { qw } else { qi } * x[1 + k];
+        }
+        m.diff2(oklab(m.avg(y[0], &y[1..])), t)
+    };
+    let (mut qw, mut qi) = (q, q);
+    for _ in 0..3 {
+        qw = golden01(|v| e(&mut y, v, qi));
+        qi = golden01(|v| e(&mut y, qw, v));
+    }
+    // never worse than the one scale
+    if e(&mut y, qw, qi) <= e(&mut y, q, q) {
+        [qw, qi]
+    } else {
+        [q; 2]
+    }
+}
+
+/// `fade_scales` for every (colour, opacity) of the design's semi-transparent pixels:
+/// colour as the `Exact` key (7 bits a channel), opacity in steps of 1/255
+struct FadeScales {
+    /// sorted codes: key << 8 | opacity
+    codes: Vec<u32>,
+    scales: Vec<[f32; 2]>,
+}
+
+impl FadeScales {
+    fn code(c: [f32; 3], a: f32) -> Option<u32> {
+        let a8 = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (a8 > 0 && a8 < 255).then(|| (Exact::key(c) as u32) << 8 | a8)
+    }
+
+    fn build(p: &Prepared, alpha: &[f32], m: &Model, exact: &Exact, sh: [f32; 3]) -> FadeScales {
+        // the distinct codes, deduplicated as they are gathered (a big soft-edged print
+        // has millions of semi-transparent pixels but few distinct codes)
+        let tidy = |mut v: Vec<u32>| {
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let codes: Vec<u32> = (0..p.h)
+            .into_par_iter()
+            .fold(Vec::new, |mut acc, y| {
+                for q in y * p.w..(y + 1) * p.w {
+                    let a = alpha[q];
+                    if a > 0.0 && a < 1.0 {
+                        if let Some(k) = FadeScales::code([p.rgb[q * 3], p.rgb[q * 3 + 1], p.rgb[q * 3 + 2]], a) {
+                            acc.push(k);
+                        }
+                    }
+                }
+                if acc.len() > 1 << 16 {
+                    acc = tidy(acc);
+                }
+                acc
+            })
+            .map(tidy)
+            .reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                tidy(a)
+            });
+        // the films print every coverage (the smallest dot in a share of the cells),
+        // so a fade is judged without the smallest-dot limit
+        let mf = Model { cmin: 0.0, ..m.clone() };
+        let scales = codes
+            .par_iter()
+            .map_init(
+                || vec![0f32; exact.vars],
+                |x, &k| {
+                    let key = (k >> 8) as usize;
+                    let c = [(key >> 14) & 127, (key >> 7) & 127, key & 127].map(|v| v as f32 / 127.0);
+                    exact.at(c, x);
+                    fade_scales(&mf, sh, c, (k & 255) as f32 / 255.0, x)
+                },
+            )
+            .collect();
+        FadeScales { codes, scales }
+    }
+
+    /// the coverage scales (white films, colour inks) of colour `c` at opacity `a`
+    fn at(&self, c: [f32; 3], a: f32) -> [f32; 2] {
+        if a >= 1.0 {
+            return [1.0; 2];
+        }
+        match FadeScales::code(c, a) {
+            Some(k) => self.codes.binary_search(&k).map_or([a; 2], |i| self.scales[i]),
+            None => [(a >= 0.5) as u8 as f32; 2],
+        }
+    }
+}
+
 /// a few coordinate-descent sweeps from `x` (see `solve`)
 fn refine(m: &Model, t: [f32; 3], mut x: Vec<f32>) -> Vec<f32> {
     let has_base = m.base.is_some();
@@ -1425,6 +1625,9 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
     let (w, h) = (p.w, p.h);
     let dpi = s.dpi;
     let shirt = shirt_rgb(&s.shirt);
+    // the precise tone (`Tone::Presisi`): films calibrated to print every coverage as
+    // the model counts it, fades aimed at the design as the screen shows it
+    let exact = s.exact();
     // CMYK is screened as a rosette: every film on its own angle, dots independent
     let cmyk = sep.ink_set == InkSet::Cmyk;
     let sep_owned;
@@ -1458,7 +1661,7 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
             brand
         } else {
             let base = sep.underbase.unwrap_or_else(|| needs_underbase(shirt)).then_some(sep.base_opacity);
-            let (eb, em) = (ink_set_error(pi, shirt, base, &brand, sep, s.dpi), ink_set_error(pi, shirt, base, &mixed, sep, s.dpi));
+            let (eb, em) = (ink_set_error(pi, shirt, base, &brand, sep, s.dpi, exact), ink_set_error(pi, shirt, base, &mixed, sep, s.dpi, exact));
             if em < eb * (1.0 - EXTRA_GAIN) {
                 mixed
             } else {
@@ -1498,11 +1701,12 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
     let mut keep: Vec<usize> = (0..inks.len()).collect();
     let (m, mut cov) = loop {
         let used: Vec<Ink> = keep.iter().map(|&i| inks[i]).collect();
-        let m = model_of(shirt, base, &used, keep.iter().filter(|&&i| i < base_after).count(), sep, dpi);
-        let cov = coverages(p, alpha_ink, solid, &m, &used, sep, k);
+        let m = model_of(shirt, base, &used, keep.iter().filter(|&&i| i < base_after).count(), sep, dpi, exact);
+        let cov = coverages(p, alpha_ink, solid, &m, &used, sep, dpi, k, exact.then_some(shirt));
         if sep.drop_below > 0.0 && keep.len() == inks.len() && keep.len() > 1 {
             // dots smaller than the printable minimum are cleaned from the film anyway
-            let min_cov = if sep.method == Method::Simulasi { (minarea_px(dpi) as f64 / (dpi / sep.lpi).powi(2) * 255.0).min(128.0) as u8 } else { 0 };
+            // (the precise tone prints them, as the smallest dot in a share of the cells)
+            let min_cov = if sep.method == Method::Simulasi && !exact { (minarea_px(dpi) as f64 / (dpi / sep.lpi).powi(2) * 255.0).min(128.0) as u8 } else { 0 };
             let area = alpha_ink.par_iter().map(|&a| a as f64).sum::<f64>().max(1.0);
             let share: Vec<f64> = cov[1..].par_iter().map(|c| c.iter().filter(|&&v| v >= min_cov).map(|&v| v as u64).sum::<u64>() as f64 / 255.0 / area).collect();
             let kept: Vec<usize> = keep.iter().zip(&share).filter(|(_, &u)| u * 100.0 >= sep.drop_below as f64).map(|(&i, _)| i).collect();
@@ -1564,7 +1768,7 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
                         }
                     });
                 }
-                let mut m2 = model_of(shirt, base, &used2, m.base_after, sep, dpi);
+                let mut m2 = model_of(shirt, base, &used2, m.base_after, sep, dpi, exact);
                 m2.inv = inv;
                 let n2 = used2.len();
                 (used2, m2, n2)
@@ -1592,7 +1796,7 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
         }
     });
     // underbase choke: never wider than the inks on it
-    let r = ((sep.choke_mm / 25.4 * dpi).round() as usize).min(64);
+    let r = choke_px(sep, dpi);
     if base.is_some() && r > 0 {
         cov[0] = min_filter(&cov[0], w, h, 2 * r + 1);
     }
@@ -1622,8 +1826,19 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
             let mut bits: Vec<bool> = match sep.method {
                 Method::Simulasi if !spot_f => {
                     // an inverted film prints where the threshold is above 1 - coverage
-                    let t: Vec<f32> = c.iter().map(|&v| if inverted { 1.0 - v as f32 / 255.0 } else { v as f32 / 255.0 }).collect();
+                    let mut t: Vec<f32> = c.iter().map(|&v| if inverted { 1.0 - v as f32 / 255.0 } else { v as f32 / 255.0 }).collect();
                     let grid = choose_grid(dpi, sep.lpi, angle);
+                    if exact {
+                        // the precise tone: the screen measured and inverted, so the film
+                        // prints the coverage the model counts; past the printable AM zone
+                        // a share of the cells holds the smallest printable dot (hole),
+                        // instead of dots too small to hold that the clean-up removes (a
+                        // light gradient ending in a step, highlights lost). The same
+                        // choice per cell for every film on this screen: dot on dot stays
+                        let (lo, hi) = printable_zone(dpi, sep.lpi, angle, sep.shape, grid);
+                        calibrate_cells(&mut t, sep.lpi, sep.shape, dpi, angle, grid);
+                        cell_dither(&mut t, w, 0, 0, dpi, sep.lpi, angle, grid, lo, hi);
+                    }
                     let mut b = channel_at(&t, w, h, 0, 0, dpi, sep.lpi, angle, sep.shape, grid, false);
                     if inverted {
                         b.par_iter_mut().for_each(|o| *o = !*o);
@@ -1664,8 +1879,7 @@ pub fn separate(p: &Prepared, s: &Settings, sep: &SepSettings) -> Separation {
         })
         .collect();
     let preview = simulate(&m, &films, w, h);
-
-    let delta_e = delta_e(p, &alpha, shirt, &preview, w, h, ((2.0 * dpi / sep.lpi).round() as usize).max(2), gray);
+    let delta_e = delta_e(p, &alpha, shirt, &preview, w, h, ((2.0 * dpi / sep.lpi).round() as usize).max(2), gray, exact);
     let flat_colors = flat_colors(p, shirt);
     Separation { w, h, inks, base_after, films, preview, delta_e, flat_colors }
 }
@@ -1914,8 +2128,8 @@ const EXTRA_GAIN: f32 = 0.04;
 /// how close an ink set prints the design: mean colour difference (OKLab x 100) over a
 /// sample of the design's pixels, each solved as the separation does (spot: the
 /// nearest single ink or the shirt)
-fn ink_set_error(p: &Prepared, shirt: [f32; 3], base: Option<f32>, inks: &[Ink], sep: &SepSettings, dpi: f64) -> f32 {
-    let m = model_of(shirt, base, inks, 0, sep, dpi);
+fn ink_set_error(p: &Prepared, shirt: [f32; 3], base: Option<f32>, inks: &[Ink], sep: &SepSettings, dpi: f64, exact: bool) -> f32 {
+    let m = model_of(shirt, base, inks, 0, sep, dpi, exact);
     let px = p.w * p.h;
     let qs: Vec<usize> = (0..px).step_by((px / 4000).max(1)).filter(|&q| p.alpha[q] >= 0.5).collect();
     if qs.is_empty() {
@@ -1938,12 +2152,16 @@ fn ink_set_error(p: &Prepared, shirt: [f32; 3], base: Option<f32>, inks: &[Ink],
     sum / qs.len() as f32 * 100.0
 }
 
-fn model_of(shirt: [f32; 3], base: Option<f32>, used: &[Ink], base_after: usize, sep: &SepSettings, dpi: f64) -> Model {
+fn model_of(shirt: [f32; 3], base: Option<f32>, used: &[Ink], base_after: usize, sep: &SepSettings, dpi: f64, exact: bool) -> Model {
     let mut m = Model::new(shirt, base, used, base_after);
     if sep.method == Method::Simulasi {
         // dots below the printable minimum area are cleaned from the films: the solver
         // counts such a coverage as nothing, so it picks mixes whose dots really print
-        // (a dark muted colour made of three tiny dots printed as almost nothing)
+        // (a dark muted colour made of three tiny dots printed as almost nothing). The
+        // precise tone's films do print it (the smallest dot in a share of the cells,
+        // for fades), but a colour made of sparse specks of a light ink on a dark shirt
+        // looks grainy close up: the solver keeps away from it all the same, as a hand
+        // separation makes dark tones with dark ink
         m.cmin = (minarea_px(dpi) as f64 / (dpi / sep.lpi).powi(2)).min(0.5) as f32;
     }
     m.boost = sep.boost;
@@ -1954,6 +2172,12 @@ fn model_of(shirt: [f32; 3], base: Option<f32>, used: &[Ink], base_after: usize,
     m.white_free = sep.method == Method::Simulasi
         && sep.dot_style != DotStyle::Roset
         && sep.white_angle.is_some_and(|a| (a - sep.angle).rem_euclid(180.0).min((sep.angle - a).rem_euclid(180.0)) > 0.5);
+    if exact && sep.method == Method::Simulasi {
+        // the two white films always share one screen when they have their own angle
+        // (CMYK: both on the white angle, between the process angles)
+        m.white_free |= sep.ink_set == InkSet::Cmyk;
+        m.whites_nested = true;
+    }
     if sep.method == Method::Simulasi {
         match sep.dot_style {
             DotStyle::SatuSudut => m.dot_on_dot = true,
@@ -1988,20 +2212,30 @@ fn interlock(inks: &[Ink]) -> Vec<bool> {
     inv
 }
 
-/// coverage per film (underbase first, then the inks of `m`), 0..255
-fn coverages(p: &Prepared, alpha: &[f32], solid: Option<&Vec<f32>>, m: &Model, used: &[Ink], sep: &SepSettings, k: usize) -> Vec<Vec<u8>> {
+/// coverage per film (underbase first, then the inks of `m`), 0..255. `fade` (the
+/// precise tone): the shirt (sRGB); a design pixel at opacity a prints its colour's
+/// coverages times `fade_scale` instead of times a. Where the underbase is choked, the
+/// edge of a shape (`edge_shares`) never prints less than the share of the pixel the
+/// shape covers: the choke takes the base from a ring at every edge (the colour lies
+/// on the bare shirt there, darker), and a light shape's edge on a dark shirt printed
+/// as the screen shows it (blended on sRGB values: thinner than the shape) darkened
+/// the edges twice
+#[allow(clippy::too_many_arguments)]
+fn coverages(p: &Prepared, alpha: &[f32], solid: Option<&Vec<f32>>, m: &Model, used: &[Ink], sep: &SepSettings, dpi: f64, k: usize, fade: Option<[f32; 3]>) -> Vec<Vec<u8>> {
     let (w, h) = (p.w, p.h);
     let ni = used.len();
     let mut cov: Vec<Vec<u8>> = vec![vec![0u8; w * h]; 1 + ni];
     let boost: Vec<f32> = used.iter().map(|i| 1.0 + i.boost).collect();
     let rows: Vec<Vec<u8>> = match sep.method {
         Method::Index => {
-            index_cov(p, alpha, m, k, &mut cov);
+            index_cov(p, alpha, m, k, &mut cov, fade);
             return cov;
         }
         Method::Simulasi => {
             let lut = Lut::build(m);
             let exact = Exact::build(p, alpha, m, &lut);
+            let scales = fade.map(|sh| FadeScales::build(p, alpha, m, &exact, sh));
+            let edges = if scales.is_some() && m.base.is_some() && choke_px(sep, dpi) > 0 { edge_shares(alpha, w, h, dpi / sep.lpi) } else { None };
             (0..h)
                 .into_par_iter()
                 .map(|y| {
@@ -2021,7 +2255,17 @@ fn coverages(p: &Prepared, alpha: &[f32], solid: Option<&Vec<f32>>, m: &Model, u
                             }
                         } else {
                             exact.at(c, &mut x_);
-                            x_.iter_mut().for_each(|v| *v *= a);
+                            let [qw, qi] = match &scales {
+                                Some(f) if a < 1.0 => {
+                                    let e = edges.as_ref().map_or(0.0, |e| e[q] as f32 / 255.0);
+                                    f.at(c, a).map(|v| v + e * (a - v).max(0.0))
+                                }
+                                _ => [a; 2],
+                            };
+                            x_[0] *= qw;
+                            for (i, v) in x_[1..].iter_mut().enumerate() {
+                                *v *= if Some(i) == m.hl { qw } else { qi };
+                            }
                             // "boost" by hand: this ink denser
                             for (v, b) in x_[1..].iter_mut().zip(&boost) {
                                 *v = (*v * b).min(1.0);
@@ -2062,6 +2306,39 @@ fn coverages(p: &Prepared, alpha: &[f32], solid: Option<&Vec<f32>>, m: &Model, u
     cov
 }
 
+/// the underbase choke in pixels
+fn choke_px(sep: &SepSettings, dpi: f64) -> usize {
+    ((sep.choke_mm / 25.4 * dpi).round() as usize).min(64)
+}
+
+/// opacity range over the window up to which a pixel is a fade, and from which it is
+/// the edge of a shape
+const EDGE_FROM: f32 = 0.3;
+const EDGE_TO: f32 = 0.7;
+
+/// how much each pixel's opacity is the edge of a shape rather than a fade (0..255; None
+/// = no pixel is part-transparent): the opacity's range over about one halftone cell
+/// (`cell` px). The anti-aliased edge of a shape (lettering, line work, a distressed
+/// texture) steps from clear to solid within a pixel or two, sharper than the screen
+/// can draw a tone: its opacity is the share of the pixel the shape covers. A glow, a
+/// soft shadow or smoke changes over many cells
+fn edge_shares(alpha: &[f32], w: usize, h: usize, cell: f64) -> Option<Vec<u8>> {
+    if !alpha.par_iter().any(|&a| a > 0.0 && a < 1.0) {
+        return None;
+    }
+    let size = 2 * (cell * 0.5).round().max(1.0) as usize + 1;
+    let a8: Vec<u8> = alpha.par_iter().map(|&a| (a.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+    let mut hi = max_filter(&a8, w, h, size);
+    let lo = min_filter(&a8, w, h, size);
+    drop(a8);
+    let (from, to) = (EDGE_FROM * 255.0, EDGE_TO * 255.0);
+    hi.par_iter_mut().zip(&lo).for_each(|(e, &l)| {
+        let r = (*e - l) as f32;
+        *e = ((r - from) / (to - from) * 255.0).clamp(0.0, 255.0).round() as u8;
+    });
+    Some(hi)
+}
+
 /// lettering prints solid in one ink only when one ink (or nothing) is this close to
 /// its colour (OKLab); farther colours (a soft cloud the text finder took for text,
 /// a gradient letter) keep their dots instead of turning into a flat wrong colour
@@ -2094,7 +2371,7 @@ fn nearest(m: &Model, c: [f32; 3], out: &mut [f32]) -> f32 {
 
 /// index separation: k x k blocks, each gets one ink (on base) or nothing, by error
 /// diffusion (Floyd-Steinberg, serpentine) in OKLab
-fn index_cov(p: &Prepared, alpha: &[f32], m: &Model, k: usize, cov: &mut [Vec<u8>]) {
+fn index_cov(p: &Prepared, alpha: &[f32], m: &Model, k: usize, cov: &mut [Vec<u8>], fade: Option<[f32; 3]>) {
     let (w, h) = (p.w, p.h);
     let (bw, bh) = (w.div_ceil(k), h.div_ceil(k));
     // the candidates: nothing (the shirt) and every ink on full base
@@ -2104,7 +2381,13 @@ fn index_cov(p: &Prepared, alpha: &[f32], m: &Model, k: usize, cov: &mut [Vec<u8
         x[i] = 1.0;
         cand.push((oklab(m.mix(if m.base.is_some() { 1.0 } else { 0.0 }, &x)), Some(i)));
     }
-    // block targets: the design over the shirt (linear mix), as OKLab
+    // the precise tone: the error is spread as light (linear values), as the eye mixes
+    // the blocks; spread as OKLab values, a mix of light and dark blocks averages to a
+    // lighter colour than wanted (the print came out 5-13 L lighter)
+    if let Some(sh) = fade {
+        return index_cov_light(p, alpha, m, k, cov, sh);
+    }
+    // block targets: the design over the shirt (a light mix), as OKLab
     let mut tgt = vec![[0f32; 3]; bw * bh];
     tgt.par_iter_mut().enumerate().for_each(|(b, t)| {
         let (bx, by) = (b % bw, b / bw);
@@ -2166,6 +2449,92 @@ fn index_cov(p: &Prepared, alpha: &[f32], m: &Model, k: usize, cov: &mut [Vec<u8
         }
     }
 }
+
+/// `index_cov` of the precise tone: block targets = the design over the shirt as the
+/// screen shows it (blended on sRGB values), the ink of a block = the candidate nearest
+/// (OKLab) to the target plus the error so far, and the error is spread as light
+/// (linear values): the blocks then mix, seen from a little distance, to the target
+fn index_cov_light(p: &Prepared, alpha: &[f32], m: &Model, k: usize, cov: &mut [Vec<u8>], sh: [f32; 3]) {
+    let (w, h) = (p.w, p.h);
+    let (bw, bh) = (w.div_ceil(k), h.div_ceil(k));
+    // the candidates: nothing (the shirt) and every ink on full base, linear + OKLab
+    let mut cand: Vec<([f32; 3], [f32; 3], Option<usize>)> = vec![(m.shirt, oklab(m.shirt), None)];
+    for i in 0..m.inks.len() {
+        let mut x = vec![0f32; m.inks.len()];
+        x[i] = 1.0;
+        let c = m.mix(if m.base.is_some() { 1.0 } else { 0.0 }, &x);
+        cand.push((c, oklab(c), Some(i)));
+    }
+    let mut tgt = vec![[0f32; 3]; bw * bh];
+    tgt.par_iter_mut().enumerate().for_each(|(b, t)| {
+        let (bx, by) = (b % bw, b / bw);
+        let mut acc = [0f32; 3];
+        let mut nn = 0f32;
+        for y in by * k..((by + 1) * k).min(h) {
+            for x in bx * k..((bx + 1) * k).min(w) {
+                let q = y * w + x;
+                let a = alpha[q];
+                for ch in 0..3 {
+                    acc[ch] += lin(a * p.rgb[q * 3 + ch] + (1.0 - a) * sh[ch]);
+                }
+                nn += 1.0;
+            }
+        }
+        let o = oklab(acc.map(|v| v / nn.max(1.0)));
+        // the chroma boost, back to light
+        *t = oklab_inv([o[0], o[1] * (1.0 + m.boost), o[2] * (1.0 + m.boost)]);
+    });
+    let mut err = vec![[0f32; 3]; bw * 2];
+    let mut pick = vec![None; bw * bh];
+    for by in 0..bh {
+        let (cur, nxt) = err.split_at_mut(bw);
+        cur.copy_from_slice(nxt);
+        nxt.iter_mut().for_each(|e| *e = [0.0; 3]);
+        let ltr = by % 2 == 0;
+        for i in 0..bw {
+            let bx = if ltr { i } else { bw - 1 - i };
+            let b = by * bw + bx;
+            // the error carried is bounded: a colour the inks cannot reach must not drag
+            // its error far into the colours around it
+            let want = [0, 1, 2].map(|ch| tgt[b][ch] + cur[bx][ch].clamp(-INDEX_ERR, INDEX_ERR));
+            let wo = oklab(want.map(|v| v.clamp(0.0, 1.0)));
+            let &(c, _, ink) = cand.iter().min_by(|a, b2| dist2(a.1, wo).total_cmp(&dist2(b2.1, wo))).unwrap();
+            pick[b] = ink;
+            let e = [want[0] - c[0], want[1] - c[1], want[2] - c[2]];
+            let fwd = |x: usize| if ltr { x.checked_add(1).filter(|&v| v < bw) } else { x.checked_sub(1) };
+            let back = |x: usize| if ltr { x.checked_sub(1) } else { x.checked_add(1).filter(|&v| v < bw) };
+            for ch in 0..3 {
+                if let Some(f) = fwd(bx) {
+                    cur[f][ch] += e[ch] * 7.0 / 16.0;
+                    nxt[f][ch] += e[ch] * 1.0 / 16.0;
+                }
+                if let Some(bk) = back(bx) {
+                    nxt[bk][ch] += e[ch] * 3.0 / 16.0;
+                }
+                nxt[bx][ch] += e[ch] * 5.0 / 16.0;
+            }
+        }
+    }
+    // every pixel of the design prints its block's ink: the block's target already
+    // counts its opacity
+    for y in 0..h {
+        for x in 0..w {
+            let q = y * w + x;
+            if alpha[q] <= 0.0 {
+                continue;
+            }
+            if let Some(i) = pick[(y / k) * bw + x / k] {
+                if m.base.is_some() {
+                    cov[0][q] = 255;
+                }
+                cov[1 + i][q] = 255;
+            }
+        }
+    }
+}
+
+/// the error (linear light, per channel) an index block passes on at most
+const INDEX_ERR: f32 = 0.35;
 
 /// "titik maksimum": a white film above `max_dot` where the design colour varies (a
 /// light gradient the inks cannot quite reach, clipped into a flat solid patch; above
@@ -2243,25 +2612,6 @@ fn cap_gradients(cov: &mut [Vec<u8>], p: &Prepared, alpha: &[f32], flat: Option<
     }
 }
 
-/// ink islands and holes smaller than the printable minimum (0.15 mm) removed / filled
-fn clean_bits(b: &mut [bool], w: usize, h: usize, dpi: f64) {
-    let amin = minarea_px(dpi);
-    let tiny = small_components(b, w, h, amin);
-    b.par_iter_mut().zip(tiny.par_iter()).for_each(|(v, &t)| {
-        if t {
-            *v = false;
-        }
-    });
-    drop(tiny);
-    let holes: Vec<bool> = b.par_iter().map(|v| !v).collect();
-    let fill = small_components(&holes, w, h, amin);
-    b.par_iter_mut().zip(fill.par_iter()).for_each(|(v, &f)| {
-        if f {
-            *v = true;
-        }
-    });
-}
-
 /// the print simulated from the films (RGBA8; alpha 0 where nothing prints)
 fn simulate(m: &Model, films: &[Film], w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
@@ -2333,7 +2683,8 @@ pub fn simulate_visible(films: &[Film], visible: &[bool], shirt: [f32; 3], x0: u
 /// both averaged over `cell` x `cell` blocks (two halftone cells: what the eye sees
 /// from a little distance), over
 /// the blocks where the design prints
-fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h: usize, cell: usize, gray: bool) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h: usize, cell: usize, gray: bool, exact: bool) -> f32 {
     let sh = shirt.map(lin);
     let (bw, bh) = (w.div_ceil(cell), h.div_ceil(cell));
     let r: Vec<(f64, f64)> = (0..bh)
@@ -2349,7 +2700,9 @@ fn delta_e(p: &Prepared, alpha: &[f32], shirt: [f32; 3], sim: &[u8], w: usize, h
                         cov += al;
                         nn += 1.0;
                         for ch in 0..3 {
-                            a[ch] += al * lin(p.rgb[q * 3 + ch]) + (1.0 - al) * sh[ch];
+                            // the design over the shirt: as the screen shows it (blended on
+                            // sRGB values) for the precise tone, else as a light mix
+                            a[ch] += if exact { lin(al * p.rgb[q * 3 + ch] + (1.0 - al) * shirt[ch]) } else { al * lin(p.rgb[q * 3 + ch]) + (1.0 - al) * sh[ch] };
                             b[ch] += if sim[q * 4 + 3] == 255 { lin(sim[q * 4 + ch] as f32 / 255.0) } else { sh[ch] };
                         }
                     }

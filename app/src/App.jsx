@@ -470,8 +470,9 @@ export default function App() {
       const orig = from ? { path: from, k: proj.ai.k, result: image } : null
       if (image && !(await openPath(image, { autoShirt: false, ai: orig }))) return // the message is already shown
       freshHistory()
-      // a project saved before "Latar pintar" keeps the classic background removal (same result)
-      setS({ ...mergeSettings({ ...DEFAULTS, bgSmart: !!(proj.settings && 'bgSmart' in proj.settings && proj.settings.bgSmart) }, proj.settings, PROJECT_KEYS), _src: image ? { path: image, ai: orig } : sRef.current._src })
+      // a project saved before "Latar pintar" keeps the classic background removal, one
+      // saved before the precise tone keeps the classic tone (same result)
+      setS({ ...mergeSettings({ ...DEFAULTS, bgSmart: !!(proj.settings && 'bgSmart' in proj.settings && proj.settings.bgSmart), tone: 'klasik' }, proj.settings, PROJECT_KEYS), _src: image ? { path: image, ai: orig } : sRef.current._src })
       if (!image) {
         const msg = L(`Gambar proyek tidak ditemukan: ${proj.image}. Pengaturan sudah dimuat; buka gambarnya lewat "Buka gambar…".`, `Project image not found: ${proj.image}. The settings are loaded; open the image with "Open image…".`)
         setErr(msg)
@@ -1500,6 +1501,15 @@ export default function App() {
     </>
   )
   const amLike = s.pattern === 'am' || s.pattern === 'interlock'
+  // the tone choice explained (sablon: the films)
+  const toneHint = (sab) => s.tone === 'klasik'
+    ? L('Klasik: ukuran titik = nilai warna desain (seperti versi lama). Dari jarak lihat mata mencampur titik dan kaos sebagai cahaya, jadi cetakan tampak lebih terang dari desain: abu-abu tengah, warna gelap, bayangan, glow dan pinggiran lembut paling terasa.',
+      'Classic: dot size = the design value (as before). From viewing distance the eye mixes dots and shirt as light, so the print looks lighter than the design: mid greys, dark colours, shadows, glows and soft edges most.')
+    : sab
+    ? L('Presisi: film membidik warna desain seperti tampil di layar, termasuk glow dan pinggiran lembut, dan nada paling terang / paling gelap tetap jadi titik kecil berukuran minimum yang jarang (tidak hilang mendadak di ujung gradasi). Pratinjau saat diperkecil mencampur titik sebagai cahaya, seperti mata dari jarak lihat.',
+      'Precise: the films aim at the design colour as the screen shows it, glows and soft edges included, and the lightest / darkest tones stay as sparse dots of the smallest printable size (no sudden cut at the end of a gradient). The zoomed-out preview mixes the dots as light, as the eye does from viewing distance.')
+    : L('Presisi: ukuran titik dihitung dari cahaya, seperti mata mencampur titik dan kaos dari jarak lihat, jadi warna cetak sama dengan desain di layar (bayangan gelap, glow dan pinggiran lembut juga). Nada yang butuh titik lebih kecil dari batas cetak jadi titik minimum yang jarang. Pratinjau saat diperkecil mencampur dengan cara yang sama.',
+      'Precise: dot sizes come from light, the way the eye mixes dots and shirt from viewing distance, so the print matches the design on screen (dark shadows, glows and soft edges too). Tones that would need dots below the printable size become sparse dots of the smallest size. The zoomed-out preview mixes the same way.')
   const sectionHalftone = (
     <>
       <Row label="Halftone" hint={s.halftoneOn
@@ -1620,6 +1630,9 @@ export default function App() {
               <NumField className="short" value={s.fadesArea} min={1} max={100} step={1} onCommit={(v) => set({ fadesArea: v })} />
             </Row>
           )}
+          <Row label={L('Nada warna', 'Tone')} hint={toneHint(false)}>
+            <Seg value={s.tone === 'klasik' ? 'klasik' : 'presisi'} options={[['presisi', L('Presisi', 'Precise')], ['klasik', L('Klasik', 'Classic')]]} onChange={(v) => set({ tone: v })} />
+          </Row>
           {s.shirtType !== 'hitam' && !s.fades && !s.trueDots && (
             <Row label={L('Hitam (K)', 'Black (K)')} hint={L('GCR: abu-abu/bayangan jadi titik hitam bersih. Garis saja: hanya garis hitam pekat.', 'GCR: greys/shadows become clean black dots. Lines: only solid black lines.')}>
               <Seg value={s.k} onChange={(v) => set({ k: v })} options={[['off', L('Mati', 'Off')], ['garis', L('Garis', 'Lines')], ['gcr', 'GCR']]} />
@@ -2081,6 +2094,11 @@ export default function App() {
           hint={L('Warna dibuat lebih jenuh dari desain (+%), karena hasil sablon di kaos sering terlihat lebih kalem dari layar. 0 = sesuai desain. Untuk satu tinta saja, pakai angka boost di daftar tinta.', 'Colours aimed more saturated than the design (+%), since prints on shirts often look calmer than the screen. 0 = as designed. For one ink only, use the boost number in the ink list.')}>
           <Slider min={0} max={30} step={1} value={s.sepBoost} onCommit={(v) => set({ sepBoost: v })} />
           <NumField className="short" value={s.sepBoost} min={0} max={50} step={1} digits={0} onCommit={(v) => set({ sepBoost: v })} />
+        </Row>
+      )}
+      {s.sepMethod !== 'spot' && (
+        <Row label={L('Nada warna', 'Tone')} hint={toneHint(true)}>
+          <Seg value={s.tone === 'klasik' ? 'klasik' : 'presisi'} options={[['presisi', L('Presisi', 'Precise')], ['klasik', L('Klasik', 'Classic')]]} onChange={(v) => set({ tone: v })} />
         </Row>
       )}
       {s.sepMethod === 'simulasi' && (

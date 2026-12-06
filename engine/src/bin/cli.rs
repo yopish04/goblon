@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use clap::Parser;
 use studiozea_engine::{
-    distress, io, noise::Grain, BgMode, GridChoice, Job, KMode, Pattern, Settings, Shape, Shirt,
+    distress, io, noise::Grain, BgMode, GridChoice, Job, KMode, Pattern, Settings, Shape, Shirt, Tone,
 };
 
 #[derive(Parser)]
@@ -64,6 +64,10 @@ struct Args {
     /// am | fm | grain-halus | grain-sedang | grain-kasar
     #[arg(long, default_value = "am")]
     pola: String,
+    /// tone: klasik (dot size = design value) | presisi (dots sized by light, as the eye
+    /// mixes them; sablon: calibrated films, fades as designed)
+    #[arg(long, default_value = "klasik")]
+    nada: String,
     /// auto | rapi | presisi
     #[arg(long, default_value = "auto")]
     grid: String,
@@ -322,6 +326,11 @@ fn main() -> Result<()> {
             x => bail!("unknown grid {x}"),
         },
         pattern,
+        tone: match a.nada.as_str() {
+            "klasik" => Tone::Klasik,
+            "presisi" => Tone::Presisi,
+            x => bail!("unknown nada {x} (klasik | presisi)"),
+        },
         k: match a.k.as_str() {
             "off" => KMode::Off,
             "garis" => KMode::Garis,

@@ -261,7 +261,7 @@ pub fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     slope * (x - xp[j]) + fp[j]
 }
 
-type ZoneKey = (u64, u64, u64, Shape, Grid);
+type ZoneKey = (u64, u64, u64, Shape, Grid, bool);
 fn zone_cache() -> &'static Mutex<HashMap<ZoneKey, (f64, f64)>> {
     static C: OnceLock<Mutex<HashMap<ZoneKey, (f64, f64)>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
@@ -284,7 +284,20 @@ fn tiny_frac(m: &[bool], n: usize, amin: u32) -> f64 {
 
 /// tone range in which the AM screen makes only printable islands/holes
 pub fn safe_zone(dpi: f64, lpi: f64, deg: f64, shape: Shape, grid: Grid) -> (f64, f64) {
-    let key = (dpi.to_bits(), lpi.to_bits(), deg.to_bits(), shape, grid);
+    tone_zone(dpi, lpi, deg, shape, grid, false)
+}
+
+/// `safe_zone` where a tone at which the screen prints no dot at all, or no hole, does
+/// not count as printable either. With one cell per screen tile (35 LPI at 300 dpi) the
+/// first tone tested has no dot yet, so `safe_zone` gives the whole range to AM and the
+/// clean-up then removes every dot below the minimum area (the light end of a gradient
+/// lost, up to ~4 % coverage). The zone of the precise tone (`render::Tone::Presisi`)
+pub fn printable_zone(dpi: f64, lpi: f64, deg: f64, shape: Shape, grid: Grid) -> (f64, f64) {
+    tone_zone(dpi, lpi, deg, shape, grid, true)
+}
+
+fn tone_zone(dpi: f64, lpi: f64, deg: f64, shape: Shape, grid: Grid, strict: bool) -> (f64, f64) {
+    let key = (dpi.to_bits(), lpi.to_bits(), deg.to_bits(), shape, grid, strict);
     if let Some(z) = zone_cache().lock().unwrap().get(&key) {
         return *z;
     }
@@ -298,6 +311,9 @@ pub fn safe_zone(dpi: f64, lpi: f64, deg: f64, shape: Shape, grid: Grid) -> (f64
         .map(|&t| {
             let b: Vec<bool> = tt.iter().map(|&v| t > v).collect();
             let nb: Vec<bool> = b.iter().map(|&v| !v).collect();
+            if strict && !(b.contains(&true) && nb.contains(&true)) {
+                return false;
+            }
             tiny_frac(&b, n, amin).max(tiny_frac(&nb, n, amin)) <= 0.02
         })
         .collect();
@@ -330,6 +346,7 @@ pub fn channel(
 }
 
 /// `channel` for a window at (ox, oy) of the full print (block aligned, see fm_bits_at)
+#[allow(clippy::too_many_arguments)]
 pub fn channel_at(
     t: &[f32],
     w: usize,
@@ -343,19 +360,38 @@ pub fn channel_at(
     grid: Grid,
     hybrid: bool,
 ) -> Vec<bool> {
+    let zone = hybrid.then(|| safe_zone(dpi, lpi, deg, shape, grid));
+    channel_zone_at(t, w, h, ox, oy, dpi, lpi, deg, shape, grid, zone)
+}
+
+/// `channel_at` with the AM tone zone given: FM where the local mean is outside it
+/// (None = AM everywhere)
+#[allow(clippy::too_many_arguments)]
+pub fn channel_zone_at(
+    t: &[f32],
+    w: usize,
+    h: usize,
+    ox: usize,
+    oy: usize,
+    dpi: f64,
+    lpi: f64,
+    deg: f64,
+    shape: Shape,
+    grid: Grid,
+    zone: Option<(f64, f64)>,
+) -> Vec<bool> {
     let tile = threshold_tile(dpi, lpi, deg, shape, grid);
     let mut am = vec![false; w * h];
-    am.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+    am.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
         let mut th = vec![0f32; w];
         tile.row(ox, y + oy, &mut th);
         for (x, o) in row.iter_mut().enumerate() {
             *o = t[y * w + x] > th[x];
         }
     });
-    if !hybrid {
+    let Some((lo, hi)) = zone else {
         return am;
-    }
-    let (lo, hi) = safe_zone(dpi, lpi, deg, shape, grid);
+    };
     let (lo, hi) = (lo as f32, hi as f32);
     if w == 0 || h == 0 {
         return am;
@@ -382,7 +418,48 @@ pub fn channel_at(
     am
 }
 
-type CalKey = (u64, Shape, u64, [u64; 3], Grid);
+/// the precise tone's cell screen: outside the printable AM zone [lo, hi] a halftone
+/// cell holds the smallest printable dot or nothing (the smallest printable hole or
+/// solid), chosen per cell by blue noise so the share of cells keeps the tone (instead
+/// of `interlock_snap`'s rounding, or dots too small to hold). Every dot keeps the same
+/// neat shape. In place; (ox, oy) = window origin in the print. Planes screened on the
+/// same lattice (same angle, LPI, grid and origin) get the same choice per cell: a
+/// lighter tone's dots are a subset of a darker one's, so dots stay nested (dot on dot)
+/// as with plain AM
+#[allow(clippy::too_many_arguments)]
+pub fn cell_dither(t: &mut [f32], w: usize, ox: usize, oy: usize, dpi: f64, lpi: f64, deg: f64, grid: Grid, lo: f64, hi: f64) {
+    let (p, q, n) = crate::screen::rational_grid(dpi, lpi, deg, grid);
+    let s = p * p + q * q;
+    let bn = blue_noise();
+    let (lo, hi) = (lo as f32, hi as f32);
+    t.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let v = *o;
+            if v < lo || v > hi {
+                // the dot (light end) or hole (dark end) of this pixel, by its lattice
+                // coordinates as the threshold tile has them: a dot in the middle of its
+                // cell, a hole on the cell corner the four cells around it share
+                let (xx, yy) = ((x + ox) as i64, (y + oy) as i64);
+                let (ci, cj) = ((xx * p + yy * q) * n, (-xx * q + yy * p) * n);
+                let (ci, cj) = if v < lo { (ci.div_euclid(s), cj.div_euclid(s)) } else { ((2 * ci + s).div_euclid(2 * s), (2 * cj + s).div_euclid(2 * s)) };
+                let r = bn.at(ci.rem_euclid(1 << 20) as usize, cj.rem_euclid(1 << 20) as usize);
+                *o = if v < lo {
+                    if v / lo.max(1e-6) > r {
+                        lo
+                    } else {
+                        0.0
+                    }
+                } else if (1.0 - v) / (1.0 - hi).max(1e-6) > r {
+                    hi
+                } else {
+                    1.0
+                };
+            }
+        }
+    });
+}
+
+type CalKey = (u64, Shape, u64, [u64; 3], Grid, u8);
 type Lut = Arc<(Vec<f64>, Vec<f64>)>;
 fn cal_cache() -> &'static Mutex<HashMap<CalKey, Lut>> {
     static C: OnceLock<Mutex<HashMap<CalKey, Lut>>> = OnceLock::new();
@@ -392,12 +469,20 @@ fn cal_cache() -> &'static Mutex<HashMap<CalKey, Lut>> {
 /// measured tone -> coverage curve (AM + FM zones, no clean-up), inverted.
 /// Returns (lut_t, inv) both as f64 copies of the f32 values numpy holds.
 pub fn calib_curve(lpi: f64, shape: Shape, dpi: f64, angles: [f64; 3], grid: Grid) -> Lut {
+    calib_curve_with(lpi, shape, dpi, angles, grid, false)
+}
+
+/// `calib_curve`, or with `exact` (the precise tone) the screen with the printable zone
+/// (`printable_zone`) and the coverage measured after the clean-up (islands and holes
+/// below the minimum area), as it prints
+pub fn calib_curve_with(lpi: f64, shape: Shape, dpi: f64, angles: [f64; 3], grid: Grid, exact: bool) -> Lut {
     let key = (
         lpi.to_bits(),
         shape,
         dpi.to_bits(),
         angles.map(f64::to_bits),
         grid,
+        exact as u8,
     );
     if let Some(l) = cal_cache().lock().unwrap().get(&key) {
         return l.clone();
@@ -411,7 +496,14 @@ pub fn calib_curve(lpi: f64, shape: Shape, dpi: f64, angles: [f64; 3], grid: Gri
     let fsize = (31usize).max((4.0 * dpi / lpi) as usize);
     let covs: Vec<Vec<f32>> = (0..3)
         .map(|c| {
-            let b = channel(&ramp, w, h, dpi, lpi, angles[c], shape, grid, true);
+            let b = if exact {
+                let zone = printable_zone(dpi, lpi, angles[c], shape, grid);
+                let mut b = channel_zone_at(&ramp, w, h, 0, 0, dpi, lpi, angles[c], shape, grid, Some(zone));
+                clean_bits(&mut b, w, h, dpi);
+                b
+            } else {
+                channel(&ramp, w, h, dpi, lpi, angles[c], shape, grid, true)
+            };
             let mean: Vec<f32> = (0..w)
                 .map(|x| {
                     let cnt = (0..h).filter(|&y| b[y * w + x]).count();
@@ -461,11 +553,103 @@ pub fn calibrate(
     angles: [f64; 3],
     grid: Grid,
 ) -> Vec<f32> {
-    let l = calib_curve(lpi, shape, dpi, angles, grid);
+    calibrate_with(t, lpi, shape, dpi, angles, grid, false)
+}
+
+/// `calibrate` through `calib_curve_with(.., exact)`
+pub fn calibrate_with(t: &[f32], lpi: f64, shape: Shape, dpi: f64, angles: [f64; 3], grid: Grid, exact: bool) -> Vec<f32> {
+    let l = calib_curve_with(lpi, shape, dpi, angles, grid, exact);
     let (xp, fp) = (&l.0, &l.1);
     t.par_iter()
         .map(|&v| interp_grid(v as f64, xp, fp) as f32)
         .collect()
+}
+
+/// the cell screen of the precise tone (`cell_dither` outside the printable zone, AM
+/// inside, then `clean_bits`), measured and inverted: wanted coverage -> tone to screen.
+/// In the zone the coverage is measured on a ramp after the clean-up; outside it is
+/// linear (a share of the cells holds the zone's smallest dot / hole), so the curve has
+/// no noise there. One angle (sablon films: every film of a screen on it)
+pub fn calib_curve_cells(lpi: f64, shape: Shape, dpi: f64, deg: f64, grid: Grid) -> Lut {
+    let key = (lpi.to_bits(), shape, dpi.to_bits(), [deg.to_bits(); 3], grid, 2u8);
+    if let Some(l) = cal_cache().lock().unwrap().get(&key) {
+        return l.clone();
+    }
+    let (lo, hi) = printable_zone(dpi, lpi, deg, shape, grid);
+    // printed coverage per tone on a fine grid of 0..1
+    const N: usize = 4097;
+    let ts = linspace(0.0, 1.0, N);
+    let cov: Vec<f64> = if hi - lo < 0.02 {
+        // no usable AM zone: the dither alone (keeps the tone)
+        ts.clone()
+    } else {
+        let k = ((dpi as usize) / 300).max(1);
+        let cell = dpi / lpi;
+        let (w, h) = ((2048 * k).max((64.0 * cell).ceil() as usize), (96 * k).max((4.0 * cell).ceil() as usize));
+        let tz: Vec<f32> = linspace(lo, hi, w).iter().map(|&v| v as f32).collect();
+        let ramp: Vec<f32> = (0..w * h).map(|p| tz[p % w]).collect();
+        let mut b = channel_zone_at(&ramp, w, h, 0, 0, dpi, lpi, deg, shape, grid, None);
+        clean_bits(&mut b, w, h, dpi);
+        let mean: Vec<f32> = (0..w).map(|x| ((0..h).filter(|&y| b[y * w + x]).count() as f64 / h as f64) as f32).collect();
+        let mut c = uniform_filter1d(&mean, (31usize).max((4.0 * cell) as usize));
+        for i in 1..w {
+            if c[i] < c[i - 1] {
+                c[i] = c[i - 1];
+            }
+        }
+        let tz: Vec<f64> = tz.iter().map(|&v| v as f64).collect();
+        let cz: Vec<f64> = c.iter().map(|&v| v as f64).collect();
+        let (clo, chi) = (cz[0], cz[w - 1]);
+        ts.iter()
+            .map(|&t| {
+                if t < lo {
+                    t / lo * clo
+                } else if t > hi {
+                    1.0 - (1.0 - t) / (1.0 - hi) * (1.0 - chi)
+                } else {
+                    interp(t, &tz, &cz)
+                }
+            })
+            .collect()
+    };
+    // strictly increasing for the inversion
+    let xp: Vec<f64> = cov.iter().enumerate().map(|(i, &c)| c + i as f64 * 1e-9).collect();
+    let lut_t = linspace(0.0, 1.0, 1025);
+    let inv: Vec<f64> = lut_t.iter().map(|&x| interp(x, &xp, &ts)).collect();
+    let l = Arc::new((lut_t, inv));
+    let mut c = cal_cache().lock().unwrap();
+    if c.len() >= 64 {
+        c.clear();
+    }
+    c.insert(key, l.clone());
+    l
+}
+
+/// `calib_curve_cells` applied in place
+pub fn calibrate_cells(t: &mut [f32], lpi: f64, shape: Shape, dpi: f64, deg: f64, grid: Grid) {
+    let l = calib_curve_cells(lpi, shape, dpi, deg, grid);
+    let (xp, fp) = (&l.0, &l.1);
+    t.par_iter_mut().for_each(|v| *v = interp_grid(*v as f64, xp, fp) as f32);
+}
+
+/// one bit plane: ink islands and holes smaller than the printable minimum (0.15 mm)
+/// removed / filled
+pub fn clean_bits(b: &mut [bool], w: usize, h: usize, dpi: f64) {
+    let amin = minarea_px(dpi);
+    let tiny = small_components(b, w, h, amin);
+    b.par_iter_mut().zip(tiny.par_iter()).for_each(|(v, &t)| {
+        if t {
+            *v = false;
+        }
+    });
+    drop(tiny);
+    let holes: Vec<bool> = b.par_iter().map(|v| !v).collect();
+    let fill = small_components(&holes, w, h, amin);
+    b.par_iter_mut().zip(fill.par_iter()).for_each(|(v, &f)| {
+        if f {
+            *v = true;
+        }
+    });
 }
 
 /// `interp` for the calibration table, whose xp is linspace(0, 1, 1025) (exactly

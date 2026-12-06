@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use studiozea_engine::{
     band::{render_packed, Plan, Resizer},
-    bg, distress, io, noise::Grain, render, resize, GridChoice, KMode, Pattern, Prepared, Settings, TrueDots, Shape, Shirt,
+    bg, distress, io, noise::Grain, render, resize, GridChoice, KMode, Pattern, Prepared, Settings, TrueDots, Shape, Shirt, Tone,
 };
 
 fn settings(p: &Value) -> Settings {
@@ -141,8 +141,11 @@ fn bands_and_windows_match_full_render() {
         textured.distress = texture_stack(ci as u32);
         // true-colour dots (Settings::true_dots) on a few cases: one screen, own colours
         let mut variants = vec![(plain.clone(), ""), (textured, " +tekstur")];
+        // the precise tone (cell screen, dithered ends, light-based dot colours) too
+        variants.push((Settings { tone: Tone::Presisi, ..plain.clone() }, " +presisi"));
         if ci < 4 && plain.halftone_area != Some(0.0) {
-            variants.push((Settings { true_dots: Some(TrueDots::default()), halftone_area: None, ..plain }, " +titik-warna"));
+            variants.push((Settings { true_dots: Some(TrueDots::default()), halftone_area: None, ..plain.clone() }, " +titik-warna"));
+            variants.push((Settings { true_dots: Some(TrueDots::default()), halftone_area: None, tone: Tone::Presisi, ..plain }, " +titik-warna presisi"));
         }
         for (s, tag) in variants {
             let name = format!("{name}{tag}");
@@ -206,7 +209,8 @@ fn rgba8_source_equals_float_load() {
 }
 
 /// the running overview averages real colour values (true-colour output of
-/// "halftone only on fades" once showed up white when zoomed out)
+/// "halftone only on fades" once showed up white when zoomed out), as light: what the
+/// print looks like from a distance
 #[test]
 fn overview_keeps_true_colours() {
     let (w, h) = (8usize, 4usize);
@@ -216,23 +220,26 @@ fn overview_keeps_true_colours() {
     }
     let mut ov = studiozea_engine::band::Overview::new(w, h, 2);
     ov.add_rows(0, &rgba);
-    for px in ov.rgba().chunks_exact(4) {
-        assert_eq!(px, [200, 100, 50, 255]);
+    for px in ov.rgba([0.0; 3]).chunks_exact(4) {
+        assert!(px.iter().zip([200u8, 100, 50, 255]).all(|(&a, b)| a.abs_diff(b) <= 1), "{px:?}");
     }
-    // pure colours: same result as before (0/255 averages)
+    // magenta dots on half the pixels of a black shirt: the light mix (linear 0.5 =
+    // sRGB 0.7354), shown as full magenta at 73.54 % over the shirt (alpha 188)
     let mut half = vec![0u8; w * h * 4];
     for (i, px) in half.chunks_exact_mut(4).enumerate() {
         px.copy_from_slice(if i % 2 == 0 { &[255, 0, 255, 255] } else { &[0, 0, 0, 0] });
     }
     let mut ov = studiozea_engine::band::Overview::new(w, h, 2);
     ov.add_rows(0, &half);
-    for px in ov.rgba().chunks_exact(4) {
-        assert_eq!(px, [255, 0, 255, 128]);
+    let a = (studiozea_engine::light::srgb_exact(0.5) * 255.0).round() as u8;
+    assert_eq!(a, 188);
+    for px in ov.rgba([0.0; 3]).chunks_exact(4) {
+        assert_eq!(px, [255, 0, 255, a]);
     }
 }
 
-/// the overview filled band by band (any cut) equals the plain box average of the
-/// whole print (straight alpha, n / opaque sums per overview pixel)
+/// the overview filled band by band (any cut) equals the plain box average (as light)
+/// of the whole print (n / opaque / light sums per overview pixel, `light::seen_over`)
 #[test]
 fn overview_bands_equal_plain_average() {
     let mut seed = 0x2545_f491_u64;
@@ -250,6 +257,9 @@ fn overview_bands_equal_plain_average() {
             .collect();
         let mut ov = studiozea_engine::band::Overview::new(w, h, max);
         let (ow, oh) = (ov.w, ov.h);
+        let l = studiozea_engine::light::light();
+        let lin16 = |v: u8| (l.lin8(v) * 65535.0).round() as u32;
+        let shirt = [0.2, 0.4, 0.6];
         // reference: the per-pixel mapping of the overview
         let mut acc = vec![[0u32; 5]; ow * oh];
         for y in 0..h {
@@ -259,20 +269,16 @@ fn overview_bands_equal_plain_average() {
                 a[0] += 1;
                 if px[3] != 0 {
                     a[1] += 1;
-                    a[2] += px[0] as u32;
-                    a[3] += px[1] as u32;
-                    a[4] += px[2] as u32;
+                    a[2] += lin16(px[0]);
+                    a[3] += lin16(px[1]);
+                    a[4] += lin16(px[2]);
                 }
             }
         }
         let mut want = vec![0u8; ow * oh * 4];
         for (i, a) in acc.iter().enumerate() {
-            if a[0] > 0 && a[1] > 0 {
-                want[i * 4] = ((a[2] + a[1] / 2) / a[1]) as u8;
-                want[i * 4 + 1] = ((a[3] + a[1] / 2) / a[1]) as u8;
-                want[i * 4 + 2] = ((a[4] + a[1] / 2) / a[1]) as u8;
-                want[i * 4 + 3] = ((a[1] * 255 + a[0] / 2) / a[0]) as u8;
-            }
+            let s = [a[2], a[3], a[4]].map(|v| v as f32 / 65535.0);
+            want[i * 4..i * 4 + 4].copy_from_slice(&studiozea_engine::light::seen_over(s, a[1] as f32, a[0] as f32, shirt));
         }
         // bands of uneven heights, in a shuffled order
         let mut cuts = vec![0usize];
@@ -287,7 +293,7 @@ fn overview_bands_equal_plain_average() {
         for (y0, y1) in bands {
             ov.add_rows(y0, &rgba[y0 * w * 4..y1 * w * 4]);
         }
-        assert_eq!(ov.rgba(), want, "{w}x{h} max {max}");
+        assert_eq!(ov.rgba(shirt), want, "{w}x{h} max {max}");
     }
 }
 

@@ -13,6 +13,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::Serialize;
 use studiozea_engine::band::{tone_rgba, Overview, Packed, Plan};
+use studiozea_engine::light::box_light;
 use studiozea_engine::{dtf, io, screen_info, Job, Prepared, ScreenInfo, Shirt};
 use tauri::{Emitter, Manager};
 
@@ -686,7 +687,8 @@ fn overview(kind: String, state: State<'_>) -> Result<tauri::ipc::Response, Stri
     }
     let ov = rj.overview.lock().unwrap();
     let complete = rj.done.lock().unwrap().is_some();
-    Ok(raw(ov.w, ov.h, rj.gen, complete, &ov.rgba()))
+    // the halftone mixed as light over the shirt colour (as the print looks from a distance)
+    Ok(raw(ov.w, ov.h, rj.gen, complete, &ov.rgba(sablon::shirt_rgb(&rj.plan.settings.shirt))))
 }
 
 /// tile (TILE x TILE output pixels, each = 2^level x 2^level print / source pixels)
@@ -737,7 +739,7 @@ async fn tile(kind: String, level: u32, tx: usize, ty: usize, state: State<'_>) 
         if !rj.complete(y0, y1) {
             return raw(tw, th, rj.gen, false, &vec![0u8; tw * th * 4]);
         }
-        let rgba = rj.packed.read().unwrap().box_rgba(x0, y0, tw, th, level);
+        let rgba = rj.packed.read().unwrap().box_rgba(x0, y0, tw, th, level, sablon::shirt_rgb(&rj.plan.settings.shirt));
         raw(tw, th, rj.gen, true, &rgba)
     })
     .await
@@ -1474,7 +1476,7 @@ fn visible_box(sj: &SepJob, vis: &[bool], x0: usize, y0: usize, tw: usize, th: u
             continue;
         }
         let img = io::Rgba8 { w: xb - xa, h: yb - ya, px: sablon::simulate_visible(&sj.films, vis, sj.shirt, xa, ya, xb, yb), has_alpha: true };
-        out[ty0 * tw * 4..ty1 * tw * 4].copy_from_slice(&box_rgba8(&img, 0, 0, tw, ty1 - ty0, f));
+        out[ty0 * tw * 4..ty1 * tw * 4].copy_from_slice(&box_light(&img.px, img.w, img.h, 0, 0, tw, ty1 - ty0, f, sj.shirt));
     }
     out
 }
@@ -1582,13 +1584,14 @@ fn sep_build(prep: &Arc<Prepared>, source_overview: Arc<OverviewPx>, job: &Job, 
     let preview = io::Rgba8 { w, h, px: r.preview, has_alpha: true };
     let f = w.max(h).div_ceil(OVERVIEW_MAX).max(1);
     let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
-    let preview_overview = (box_rgba8(&preview, 0, 0, ow, oh, f), ow, oh);
+    let shirt = sablon::shirt_rgb(&job.settings.shirt);
+    // the simulated print's dots mixed as light over the shirt (as it looks from a distance)
+    let preview_overview = (box_light(&preview.px, w, h, 0, 0, ow, oh, f, shirt), ow, oh);
     let infos = r
         .films
         .iter()
         .map(|fm| FilmInfo { role: fm.role, rgb: fm.ink.rgb, opacity: fm.ink.opacity, coverage: fm.bits.coverage(), src: fm.src, angle: fm.angle, inverted: fm.inverted })
         .collect();
-    let shirt = sablon::shirt_rgb(&job.settings.shirt);
     let sj = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt };
     Ok(Some((sj, infos, r.inks, r.base_after, r.delta_e, r.flat_colors)))
 }
@@ -1765,7 +1768,7 @@ async fn sep_tile(kind: String, level: u32, tx: usize, ty: usize, state: State<'
     let th = (ph - y0).div_ceil(f).min(TILE);
     let (x1, y1) = ((x0 + tw * f).min(pw), (y0 + th * f).min(ph));
     tauri::async_runtime::spawn_blocking(move || match kind.as_str() {
-        "sep" => raw(tw, th, sj.gen, true, &box_rgba8(&sj.preview, x0, y0, tw, th, f)),
+        "sep" => raw(tw, th, sj.gen, true, &box_light(&sj.preview.px, sj.preview.w, sj.preview.h, x0, y0, tw, th, f, sj.shirt)),
         "source" => {
             let _one = (level > 0).then(|| SOURCE_TILE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
             let (c, a) = sj.plan.prepared(x0, y0, x1, y1);

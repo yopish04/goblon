@@ -16,6 +16,7 @@ use crate::distress;
 use crate::dtf::{mindot_px, minarea_px};
 use crate::filters::label;
 use crate::io::Checks;
+use crate::light;
 use crate::render::{render_at_masked, Pattern, Settings};
 use crate::resize::{precompute, Coeffs};
 use crate::Prepared;
@@ -461,13 +462,16 @@ impl Packed {
     }
 
     /// box average of 2^level x 2^level print pixels -> straight-alpha RGBA8 image of
-    /// the print area [x0, x0 + tw * 2^level) x [y0, ...), clipped to the print
-    pub fn box_rgba(&self, x0: usize, y0: usize, tw: usize, th: usize, level: u32) -> Vec<u8> {
+    /// the print area [x0, x0 + tw * 2^level) x [y0, ...), clipped to the print: the
+    /// light mix over the shirt colour `shirt` (sRGB 0..1), as the print looks from a
+    /// distance (`light::seen_over`)
+    pub fn box_rgba(&self, x0: usize, y0: usize, tw: usize, th: usize, level: u32, shirt: [f32; 3]) -> Vec<u8> {
         let f = 1usize << level;
+        let l = light::light();
         let mut out = vec![0u8; tw * th * 4];
-        out.par_chunks_mut(tw * 4).enumerate().for_each(|(ty, row)| {
+        out.par_chunks_mut((tw * 4).max(1)).enumerate().for_each(|(ty, row)| {
             for tx in 0..tw {
-                let (mut n, mut sa, mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                let (mut n, mut sa, mut s) = (0u32, 0u32, [0f32; 3]);
                 for dy in 0..f {
                     let y = y0 + ty * f + dy;
                     if y >= self.h {
@@ -481,21 +485,14 @@ impl Packed {
                         let p = y * self.w + x;
                         n += 1;
                         if self.opaque(p) {
-                            let [r, g, b] = self.rgb(p);
                             sa += 1;
-                            sr += r;
-                            sg += g;
-                            sb += b;
+                            for (v, c) in s.iter_mut().zip(self.rgb(p)) {
+                                *v += l.lin8(c as u8);
+                            }
                         }
                     }
                 }
-                let o = &mut row[tx * 4..tx * 4 + 4];
-                if n > 0 && sa > 0 {
-                    o[0] = ((sr + sa / 2) / sa) as u8;
-                    o[1] = ((sg + sa / 2) / sa) as u8;
-                    o[2] = ((sb + sa / 2) / sa) as u8;
-                    o[3] = ((sa * 255 + n / 2) / n) as u8;
-                }
+                row[tx * 4..tx * 4 + 4].copy_from_slice(&light::seen_over(s, sa as f32, n as f32, shirt));
             }
         });
         out
@@ -557,7 +554,16 @@ pub struct Overview {
     ph: usize,
     /// overview column of each print column
     ox: Vec<u32>,
-    acc: Vec<[u32; 5]>, // n, opaque, sum r, sum g, sum b (0..255 over opaque pixels)
+    acc: Vec<[u32; 5]>, // n, opaque, sum r, sum g, sum b (light 0..65535 over opaque pixels)
+}
+
+/// an 8-bit sRGB value -> linear light 0..65535
+fn lin16() -> &'static [u32; 256] {
+    static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let l = light::light();
+        std::array::from_fn(|v| (l.lin8(v as u8) * 65535.0).round() as u32)
+    })
 }
 
 impl Overview {
@@ -586,6 +592,7 @@ impl Overview {
         let oy = |y: usize| (y * h / ph).min(h - 1);
         let (oy0, oy1) = (oy(y0), oy(y0 + n - 1));
         let ox = &self.ox;
+        let lin = lin16();
         self.acc[oy0 * w..(oy1 + 1) * w].par_chunks_mut(w).enumerate().for_each(|(i, cells)| {
             for (r, row) in rgba.chunks_exact(pw * 4).enumerate() {
                 if oy(y0 + r) != oy0 + i {
@@ -596,26 +603,24 @@ impl Overview {
                     a[0] += 1;
                     if px[3] != 0 {
                         a[1] += 1;
-                        // real values: true-colour output (halftone only on fades) is not 0/255
-                        a[2] += px[0] as u32;
-                        a[3] += px[1] as u32;
-                        a[4] += px[2] as u32;
+                        // the light of real values: true-colour output is not 0/255
+                        a[2] = a[2].saturating_add(lin[px[0] as usize]);
+                        a[3] = a[3].saturating_add(lin[px[1] as usize]);
+                        a[4] = a[4].saturating_add(lin[px[2] as usize]);
                     }
                 }
             }
         });
     }
 
-    pub fn rgba(&self) -> Vec<u8> {
+    /// the overview over the shirt colour `shirt` (sRGB 0..1): each pixel the light mix
+    /// of its print pixels, as the print looks from a distance (`light::seen_over`)
+    pub fn rgba(&self, shirt: [f32; 3]) -> Vec<u8> {
         let mut out = vec![0u8; self.w * self.h * 4];
         out.par_chunks_mut(self.w * 4).zip(self.acc.par_chunks(self.w)).for_each(|(o, acc)| {
             for (o, a) in o.chunks_exact_mut(4).zip(acc) {
-                if a[0] > 0 && a[1] > 0 {
-                    o[0] = ((a[2] + a[1] / 2) / a[1]) as u8;
-                    o[1] = ((a[3] + a[1] / 2) / a[1]) as u8;
-                    o[2] = ((a[4] + a[1] / 2) / a[1]) as u8;
-                    o[3] = ((a[1] * 255 + a[0] / 2) / a[0]) as u8;
-                }
+                let s = [a[2], a[3], a[4]].map(|v| v as f32 / 65535.0);
+                o.copy_from_slice(&light::seen_over(s, a[1] as f32, a[0] as f32, shirt));
             }
         });
         out

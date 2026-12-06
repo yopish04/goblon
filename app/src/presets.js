@@ -112,6 +112,10 @@ export const DEFAULTS = {
   liftColour: 100, // % : true-colour dots: colour lift (dots at full strength, smaller; 0 = design colour as is)
   k: 'off',
   edges: false,
+  // how tones become dot sizes: 'presisi' = from light (dots and shirt mix, as the eye
+  // mixes them from a distance, to the design colour) | 'klasik' = dot size = design
+  // value (the old look: prints lighter than the design). Projects saved without it: klasik
+  tone: 'presisi',
   distress: [],
   batchFit: 'lebar', // export banyak: lebar = width above, kotak = fit inside batchW x batchH cm
   batchW: 30,
@@ -247,6 +251,7 @@ export function toJob(s) {
       k: s.shirtType === 'hitam' ? 'off' : s.k,
       knockout: s.shirtType === 'warna' ? Number(s.knockout) : 0,
       edges: !!s.edges,
+      tone: s.tone === 'klasik' ? 'klasik' : 'presisi',
       distress: (s.distress || [])
         .filter((l) => l.path)
         .map((l) => ({
@@ -300,6 +305,7 @@ const ENUMS = {
   aiHalus: Object.keys(AI_DENOISE),
   aiDevice: ['otomatis', 'cpu'],
   textStyle: ['padat', 'halus'],
+  tone: ['presisi', 'klasik'],
   printMode: ['dtf', 'sablon'],
   sepMethod: ['simulasi', 'index', 'spot'],
   sepSet: ['auto', 'katalog', 'cmyk', 'grayscale', 'dasar', 'dasar-abu-dulu', 'hemat', 'gelap', 'saya'],

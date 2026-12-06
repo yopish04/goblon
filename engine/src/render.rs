@@ -5,7 +5,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::distress;
-use crate::dtf::{bayer_bits_at, calib_curve, calibrate, channel_at, clean, ed_bits_at, fm_bits_at, interlock_snap, interp_grid, safe_zone, sharp_edges};
+use crate::light;
+use crate::dtf::{bayer_bits_at, calib_curve_with, calibrate_cells, calibrate_with, cell_dither, channel_at, channel_zone_at, clean, ed_bits_at, fm_bits_at, interlock_snap, interp_grid, printable_zone, safe_zone, sharp_edges};
 use crate::noise::{green_noise, Grain};
 use crate::screen::{choose_grid, threshold_tile, Grid, Shape};
 
@@ -102,6 +103,28 @@ pub struct Settings {
     /// None = off (render unchanged). Ignored when `halftone_area` is Some(0) (no halftone)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub true_dots: Option<TrueDots>,
+    /// how the design's tones become dot sizes (`Tone`). Jobs saved without it keep the
+    /// reference look
+    #[serde(default)]
+    pub tone: Tone,
+}
+
+/// how the design's tones become dot sizes
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tone {
+    /// dot size = the design value (the reference look, port of studiozea_ref.py). The
+    /// eye mixes the dots and the shirt between them by light, so seen from a little
+    /// distance this prints lighter than the design: mid grey on a black shirt like sRGB
+    /// 188 instead of 128, dark colours and shadows most
+    #[default]
+    Klasik,
+    /// dot sizes from light (Murray-Davies): seen from a little distance the dots and the
+    /// bare shirt between them mix to the design colour over the shirt as the screen
+    /// shows it (soft edges and glows included). Sablon: the films aim at the same colour
+    /// and keep light tones in sparse dots of the smallest printable size (no step where
+    /// a gradient fades out)
+    Presisi,
 }
 
 /// settings of the true-colour dots look (`Settings::true_dots`)
@@ -154,6 +177,7 @@ impl Default for Settings {
             text_style: TextStyle::Padat,
             distress: Vec::new(),
             true_dots: None,
+            tone: Tone::Klasik,
         }
     }
 }
@@ -198,6 +222,21 @@ impl Settings {
         self.halftone_area.filter(|a| a.is_finite() && *a >= 0.0).map(|a| a.min(1.0))
     }
 
+    /// the precise tone (`Tone::Presisi`)
+    pub fn exact(&self) -> bool {
+        self.tone == Tone::Presisi
+    }
+
+    /// the AM tone zone of a screen angle: the reference `safe_zone`, with the precise
+    /// tone `printable_zone` (FM where AM dots would be too small to print)
+    pub fn am_zone(&self, deg: f64, grid: Grid) -> (f64, f64) {
+        if self.exact() {
+            printable_zone(self.dpi, self.lpi, deg, self.shape, grid)
+        } else {
+            safe_zone(self.dpi, self.lpi, deg, self.shape, grid)
+        }
+    }
+
     pub fn angles(&self) -> [f64; 3] {
         if let Some(a) = self.angles {
             return a;
@@ -225,12 +264,19 @@ fn screen1(t: &[f32], w: usize, h: usize, ox: usize, oy: usize, s: &Settings, an
         Pattern::Difusi => ed_bits_at(t, w, h, s.dpi, ox, oy),
         _ => {
             let grid = s.grid();
-            let t = if s.calibrate {
-                calibrate(t, s.lpi, s.shape, s.dpi, angs, grid)
-            } else {
-                t.to_vec()
-            };
-            let (lo, hi) = safe_zone(s.dpi, s.lpi, ang, s.shape, grid);
+            let (lo, hi) = s.am_zone(ang, grid);
+            if s.exact() {
+                // the precise tone: this very screen (AM in the printable zone, past it
+                // the smallest dot / hole in a share of the cells) measured as it prints
+                // and inverted, so every tone prints its coverage
+                let mut t = t.to_vec();
+                if s.calibrate {
+                    calibrate_cells(&mut t, s.lpi, s.shape, s.dpi, ang, grid);
+                }
+                cell_dither(&mut t, w, ox, oy, s.dpi, s.lpi, ang, grid, lo, hi);
+                return channel_at(&t, w, h, ox, oy, s.dpi, s.lpi, ang, s.shape, grid, false);
+            }
+            let t = if s.calibrate { calibrate_with(t, s.lpi, s.shape, s.dpi, angs, grid, false) } else { t.to_vec() };
             channel_at(&interlock_snap(&t, lo, hi), w, h, ox, oy, s.dpi, s.lpi, ang, s.shape, grid, false)
         }
     }
@@ -255,13 +301,13 @@ fn screen3(
     // parallel below do not all build the same table on the first band
     if matches!(s.pattern, Pattern::Am | Pattern::Interlock) {
         if s.calibrate {
-            calib_curve(s.lpi, s.shape, s.dpi, ang, grid);
+            calib_curve_with(s.lpi, s.shape, s.dpi, ang, grid, s.exact());
         }
         for c in 0..3 {
             if !ang[..c].contains(&ang[c]) {
                 threshold_tile(s.dpi, s.lpi, ang[c], s.shape, grid);
                 if s.hybrid || s.pattern == Pattern::Interlock {
-                    safe_zone(s.dpi, s.lpi, ang[c], s.shape, grid);
+                    s.am_zone(ang[c], grid);
                 }
             }
         }
@@ -272,12 +318,13 @@ fn screen3(
             Pattern::Am => {
                 // the channel's tone, calibrated on the way (as `calibrate`)
                 let t: Vec<f32> = if s.calibrate {
-                    let l = calib_curve(s.lpi, s.shape, s.dpi, ang, grid);
+                    let l = calib_curve_with(s.lpi, s.shape, s.dpi, ang, grid, s.exact());
                     tone.par_chunks(3).map(|px| interp_grid(px[c] as f64, &l.0, &l.1) as f32).collect()
                 } else {
                     plane(tone, c)
                 };
-                channel_at(&t, w, h, ox, oy, s.dpi, s.lpi, ang[c], s.shape, grid, s.hybrid)
+                let zone = s.hybrid.then(|| s.am_zone(ang[c], grid));
+                channel_zone_at(&t, w, h, ox, oy, s.dpi, s.lpi, ang[c], s.shape, grid, zone)
             }
             Pattern::Fm => fm_bits_at(&plane(tone, c), w, h, s.dpi, ox, oy),
             Pattern::Grain(g) => {
@@ -422,11 +469,12 @@ fn screen_cov(cov: &[f32], w: usize, h: usize, ox: usize, oy: usize, s: &Setting
     let mut b: Vec<bool> = match s.pattern {
         Pattern::Am => {
             let t = if s.calibrate {
-                calibrate(cov, s.lpi, s.shape, s.dpi, [ang; 3], grid)
+                calibrate_with(cov, s.lpi, s.shape, s.dpi, [ang; 3], grid, s.exact())
             } else {
                 cov.to_vec()
             };
-            channel_at(&t, w, h, ox, oy, s.dpi, s.lpi, ang, s.shape, grid, s.hybrid)
+            let zone = s.hybrid.then(|| s.am_zone(ang, grid));
+            channel_zone_at(&t, w, h, ox, oy, s.dpi, s.lpi, ang, s.shape, grid, zone)
         }
         Pattern::Fm => fm_bits_at(cov, w, h, s.dpi, ox, oy),
         Pattern::Grain(g) => {
@@ -466,6 +514,9 @@ fn render_true_dots(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usi
     let lsh = lum(sh);
     let lrange = lsh.max(1.0 - lsh).max(1e-6);
     let anchor = if lsh < 0.5 { 0.0f32 } else { 1.0 };
+    let exact = s.tone == Tone::Presisi;
+    let lt = light::light();
+    let sl = sh.map(|v| lt.lin(v));
     let mut cov = vec![0f32; n];
     let mut dot_rgb = vec![0f32; n * 3];
     cov.par_iter_mut().zip(dot_rgb.par_chunks_mut(3)).enumerate().for_each(|(p, (cv, col))| {
@@ -509,6 +560,31 @@ fn render_true_dots(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usi
             // solid: the design colour itself (the lift is for smaller dots only)
             col.copy_from_slice(&[c[p * 3].clamp(0.0, 1.0), c[p * 3 + 1].clamp(0.0, 1.0), c[p * 3 + 2].clamp(0.0, 1.0)]);
             1.0
+        } else if exact {
+            // presisi: the dot keeps its colour, its size comes from light: the share of
+            // dots that, mixed by light with the shirt between them, comes nearest
+            // (luminance weighted) to the part of the design shown there
+            let q = td.size * there;
+            let mut t = [0f32; 3];
+            let (mut num, mut den) = (0f32, 0f32);
+            for ch in 0..3 {
+                t[ch] = lt.lin(sh[ch] + q * (c[p * 3 + ch].clamp(0.0, 1.0) - sh[ch]));
+                let x = lt.lin(col[ch]) - sl[ch];
+                num += LUMA[ch] * (t[ch] - sl[ch]) * x;
+                den += LUMA[ch] * x * x;
+            }
+            let kk = if den > 1e-9 { (num / den).clamp(0.0, 1.0) } else { 0.0 };
+            // at least the share of dots that can reach the colour at all (a colour
+            // darker than a coloured shirt in some channel needs the shirt covered), and
+            // the dot colour that mixes to it exactly at that size (on black / white
+            // shirts the lifted colour itself)
+            let kk = kk.max(light::reach(t, sl));
+            if kk > 0.0 {
+                for ch in 0..3 {
+                    col[ch] = lt.srgb((sl[ch] + (t[ch] - sl[ch]) / kk).clamp(0.0, 1.0));
+                }
+            }
+            kk
         } else {
             (td.size * there * k).min(1.0)
         };
@@ -523,6 +599,9 @@ fn render_true_dots(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usi
         }
     });
 }
+
+/// luminance weights of linear sRGB (Rec. 709)
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 /// "halftone only on fades" (port of `render_fades` in studiozea_ref.py): true colours,
 /// screened only where the design fades into the shirt colour; the dots get the colour
@@ -540,12 +619,16 @@ fn render_fades(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, 
         render_solid(c, a, w, h, s, sh, coloured, o);
         return;
     }
-    let mut seen = vec![0f32; n * 3];
+    let exact = s.tone == Tone::Presisi;
+    let lt = light::light();
+    let sl = sh.map(|v| lt.lin(v));
+    // per pixel: the colour of its dot (sRGB) and the share of dots
+    let mut dot = vec![0f32; n * 3];
     let mut cov = vec![0f32; n];
-    seen.par_chunks_mut(3)
+    dot.par_chunks_mut(3)
         .zip(cov.par_iter_mut())
         .enumerate()
-        .for_each(|(p, (sp, cv))| {
+        .for_each(|(p, (dp, cv))| {
             let mut al = a[p];
             if coloured && s.knockout > 0.0 {
                 let dr = c[p * 3] - sh[0];
@@ -554,24 +637,40 @@ fn render_fades(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, 
                 let d = (dr * dr + dg * dg + db * db).sqrt();
                 al *= ((d - s.knockout + 0.06) / 0.06).clamp(0.0, 1.0);
             }
+            let mut seen = [0f32; 3];
             let mut dist = 0f32;
             for ch in 0..3 {
                 let v = al * c[p * 3 + ch] + (1.0 - al) * sh[ch];
-                sp[ch] = v;
+                seen[ch] = v;
                 dist = dist.max((v - sh[ch]).abs() / sh[ch].max(1.0 - sh[ch]));
             }
             if dist < s.clip {
                 dist = 0.0;
             }
-            *cv = (dist / area).min(1.0);
+            let k = (dist / area).min(1.0);
+            if exact && k > 0.0 {
+                // presisi: the same dots, coloured so that dots and shirt mix by light to
+                // the design colour; more dots only where no dot colour could reach it
+                let t = seen.map(|v| lt.lin(v));
+                let k = k.max(light::reach(t, sl));
+                *cv = k;
+                for ch in 0..3 {
+                    dp[ch] = lt.srgb((sl[ch] + (t[ch] - sl[ch]) / k).clamp(0.0, 1.0));
+                }
+            } else {
+                *cv = k;
+                // the colour that keeps the average
+                let k = k.max(1e-6);
+                for ch in 0..3 {
+                    dp[ch] = (sh[ch] + (seen[ch] - sh[ch]) / k).clamp(0.0, 1.0);
+                }
+            }
         });
     let b = screen_cov(&cov, w, h, ox, oy, s);
     o.par_chunks_mut(4).enumerate().for_each(|(p, px)| {
         if b[p] {
-            let k = cov[p].max(1e-6);
             for ch in 0..3 {
-                let v = (sh[ch] + (seen[p * 3 + ch] - sh[ch]) / k).clamp(0.0, 1.0);
-                px[ch] = (v * 255.0).round_ties_even() as u8;
+                px[ch] = (dot[p * 3 + ch] * 255.0).round_ties_even() as u8;
             }
             px[3] = 255;
         }
@@ -641,10 +740,15 @@ fn render_solid(c: &[f32], a: &[f32], w: usize, h: usize, s: &Settings, sh: [f32
     });
 }
 
-/// the reference look: every channel screened, output limited to the 8 pure colours
+/// the reference look: every channel screened, output limited to the 8 pure colours.
+/// `Tone::Presisi`: each channel's dots cover the share of light that the design colour
+/// over the shirt has in that channel (the pure colours are the full-light primaries),
+/// so dots and shirt mix by light to the design
 #[allow(clippy::too_many_arguments)]
 fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s: &Settings, ang: [f64; 3], o: &mut [u8]) {
     let n = w * h;
+    let exact = s.tone == Tone::Presisi;
+    let lt = light::light();
     match s.shirt {
         Shirt::Hitam => {
             let mut tone = vec![0f32; n * 3];
@@ -656,9 +760,15 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
                     t.fill(0.0);
                 }
             });
+            // presisi: the light of the design over black; hard edges still found on the
+            // design values (where the eye puts the edge)
+            let edge_tone = (exact && s.edges).then(|| tone.clone());
+            if exact {
+                tone.par_iter_mut().for_each(|v| *v = lt.lin(*v));
+            }
             let mut b = screen3(&tone, w, h, ox, oy, s, ang);
             if s.edges {
-                sharp_edges(&tone, &mut b, w, h, s.dpi);
+                sharp_edges(edge_tone.as_deref().unwrap_or(&tone), &mut b, w, h, s.dpi);
             }
             o.par_chunks_mut(4).enumerate().for_each(|(p, px)| {
                 let al = b[p * 3] || b[p * 3 + 1] || b[p * 3 + 2];
@@ -670,10 +780,25 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
         }
         Shirt::Putih | Shirt::Warna(_) => {
             let coloured = matches!(s.shirt, Shirt::Warna(_));
-            // ink per channel (clipped), the K share and what is left for C, M, Y
-            let mut kk = vec![0f32; n];
-            let mut inkp = vec![0f32; n * 3];
-            inkp.par_chunks_mut(3).zip(kk.par_iter_mut()).enumerate().for_each(|(p, (ip, kp))| {
+            let sh = match s.shirt {
+                Shirt::Warna(rgb) => rgb,
+                _ => [1.0; 3],
+            };
+            let sl = sh.map(|v| lt.lin(v));
+            // coloured shirt: the design's opacity, shirt-like colours knocked out
+            let opacity = |p: usize| -> f32 {
+                if s.knockout > 0.0 {
+                    let dr = c[p * 3] - sh[0];
+                    let dg = c[p * 3 + 1] - sh[1];
+                    let db = c[p * 3 + 2] - sh[2];
+                    let d = (dr * dr + dg * dg + db * db).sqrt();
+                    a[p] * ((d - s.knockout + 0.06) / 0.06).clamp(0.0, 1.0)
+                } else {
+                    a[p]
+                }
+            };
+            // ink per channel (clipped) of the reference look
+            let classic = |p: usize| -> [f32; 3] {
                 let mut ink = [0f32; 3];
                 for ch in 0..3 {
                     let i = p * 3 + ch;
@@ -682,6 +807,47 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
                 if ink[0].max(ink[1]).max(ink[2]) < s.clip {
                     ink = [0.0; 3];
                 }
+                ink
+            };
+            // presisi, coloured shirt: the light of the design over the shirt (as the
+            // screen blends it) and the share of opacity dots that can reach it (the
+            // design's opacity, more where the shirt between the dots keeps the mix from
+            // the colour, e.g. a dark fade on a light shirt)
+            let target = |p: usize, op: f32| -> [f32; 3] { [0, 1, 2].map(|ch| lt.lin(op * c[p * 3 + ch] + (1.0 - op) * sh[ch])) };
+            let op2: Vec<f32> = if exact && coloured {
+                (0..n)
+                    .into_par_iter()
+                    .map(|p| {
+                        let op = opacity(p);
+                        op.max(light::reach(target(p, op), sl))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // presisi: the ink whose dots over white (white shirt / white underbase) mix
+            // by light to the colour wanted inside the opacity dots
+            let precise = |p: usize| -> [f32; 3] {
+                if !coloured {
+                    return classic(p).map(|v| 1.0 - lt.lin(1.0 - v));
+                }
+                let o2 = op2[p];
+                if o2 <= 0.0 {
+                    return [0.0; 3];
+                }
+                let t = target(p, opacity(p));
+                let mut ink = [0f32; 3];
+                for ch in 0..3 {
+                    ink[ch] = 1.0 - ((t[ch] - (1.0 - o2) * sl[ch]) / o2).clamp(0.0, 1.0);
+                }
+                // nearly white dots print white (the reference clip, on the dot colour)
+                if ink.iter().fold(0f32, |m, &v| m.max(1.0 - lt.srgb(1.0 - v))) < s.clip {
+                    ink = [0.0; 3];
+                }
+                ink
+            };
+            // the K share and what is left for C, M, Y
+            let split = |ink: [f32; 3]| -> ([f32; 3], f32) {
                 let m = ink[0].min(ink[1]).min(ink[2]);
                 let k = match s.k {
                     KMode::Off => 0.0,
@@ -694,11 +860,19 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
                         }
                     }
                 };
-                *kp = k;
+                let mut ip = [0f32; 3];
                 for ch in 0..3 {
                     let v = (ink[ch] - k) / (1.0 - k).max(1e-3);
                     ip[ch] = v.clamp(0.0, 1.0);
                 }
+                (ip, k)
+            };
+            let mut kk = vec![0f32; n];
+            let mut inkp = vec![0f32; n * 3];
+            inkp.par_chunks_mut(3).zip(kk.par_iter_mut()).enumerate().for_each(|(p, (ip, kp))| {
+                let (v, k) = split(if exact { precise(p) } else { classic(p) });
+                ip.copy_from_slice(&v);
+                *kp = k;
             });
             let (mut b, kb) = rayon::join(
                 || screen3(&inkp, w, h, ox, oy, s, ang),
@@ -706,41 +880,40 @@ fn render_pure(c: &[f32], a: &[f32], w: usize, h: usize, ox: usize, oy: usize, s
                     if s.k != KMode::Off {
                         let grid = s.grid();
                         let kt = if s.calibrate {
-                            calibrate(&kk, s.lpi, s.shape, s.dpi, [45.0; 3], grid)
+                            calibrate_with(&kk, s.lpi, s.shape, s.dpi, [45.0; 3], grid, exact)
                         } else {
                             kk.clone()
                         };
-                        channel_at(&kt, w, h, ox, oy, s.dpi, s.lpi, 45.0, s.shape, grid, s.hybrid)
+                        let zone = s.hybrid.then(|| s.am_zone(45.0, grid));
+                        channel_zone_at(&kt, w, h, ox, oy, s.dpi, s.lpi, 45.0, s.shape, grid, zone)
                     } else {
                         vec![false; n]
                     }
                 },
             );
             if s.edges {
-                sharp_edges(&inkp, &mut b, w, h, s.dpi);
+                // hard edges found on the design values (where the eye puts the edge)
+                if exact {
+                    let mut ek = vec![0f32; n * 3];
+                    ek.par_chunks_mut(3).enumerate().for_each(|(p, ip)| ip.copy_from_slice(&split(classic(p)).0));
+                    sharp_edges(&ek, &mut b, w, h, s.dpi);
+                } else {
+                    sharp_edges(&inkp, &mut b, w, h, s.dpi);
+                }
             }
-            let alpha: Vec<bool> = match s.shirt {
-                Shirt::Warna(sh) => {
-                    let op: Vec<f32> = if s.knockout > 0.0 {
-                        (0..n)
-                            .into_par_iter()
-                            .map(|p| {
-                                let dr = c[p * 3] - sh[0];
-                                let dg = c[p * 3 + 1] - sh[1];
-                                let db = c[p * 3 + 2] - sh[2];
-                                let d = (dr * dr + dg * dg + db * db).sqrt();
-                                a[p] * ((d - s.knockout + 0.06) / 0.06).clamp(0.0, 1.0)
-                            })
-                            .collect()
-                    } else {
-                        a.to_vec()
-                    };
+            let alpha: Vec<bool> = if coloured {
+                if exact {
+                    // the opacity dots on another part of the blue noise than FM colour
+                    // dots (Pattern::Fm), so the two fall independently: on the same
+                    // noise the colour dots would gather inside the opacity dots
+                    let k = crate::dtf::mindot_px(s.dpi);
+                    fm_bits_at(&op2, w, h, s.dpi, ox + 64 * k, oy + 37 * k)
+                } else {
+                    let op: Vec<f32> = if s.knockout > 0.0 { (0..n).into_par_iter().map(opacity).collect() } else { a.to_vec() };
                     fm_bits_at(&op, w, h, s.dpi, ox, oy)
                 }
-                _ => (0..n)
-                    .into_par_iter()
-                    .map(|p| b[p * 3] || b[p * 3 + 1] || b[p * 3 + 2] || kb[p])
-                    .collect(),
+            } else {
+                (0..n).into_par_iter().map(|p| b[p * 3] || b[p * 3 + 1] || b[p * 3 + 2] || kb[p]).collect()
             };
             o.par_chunks_mut(4).enumerate().for_each(|(p, px)| {
                 for ch in 0..3 {
