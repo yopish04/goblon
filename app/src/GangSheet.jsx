@@ -9,6 +9,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { Card, NumField, Row, Seg, fmt, unpack } from './ui.jsx'
+import Icon from './icons.jsx'
 import { cssVar } from './theme.js'
 import { L, getLang } from './i18n.js'
 
@@ -341,10 +342,19 @@ export default function GangSheet({ s, set, items, setItems, pins, setPins, job,
         <div className="viewer gangview" ref={wrap}>
           {sheets.length ? <canvas ref={cv} onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp} onMouseLeave={() => (stopScroll(), setDrag(null))} onDoubleClick={onDouble} /> : (
             <div className="center">
-              <p className="small">
-                {L('Gang sheet menyusun banyak desain siap cetak dalam satu lembar film supaya hemat. Pakai file PNG hasil Export (atau Export banyak) dengan DPI yang sama; titik halftone disalin persis, tidak di-resize. Gambar mentah (JPG / PNG dengan latar) diproses otomatis dengan pengaturan tab Desain.',
-                  'A gang sheet packs many print-ready designs on one film to save material. Use PNG files from Export (or Batch) at the same DPI; the halftone dots are copied exactly, never resized. Raw images (JPG / PNG with a background) are processed with the Design tab settings.')}
-              </p>
+              <div className="emptycard">
+                <span className="emptyico"><Icon name="grid" size={26} /></span>
+                <h2>{L('Gang sheet masih kosong', 'The gang sheet is empty')}</h2>
+                <p>
+                  {L('Gang sheet menyusun banyak desain siap cetak dalam satu lembar film supaya hemat. Pakai file PNG hasil Export (atau Export banyak) dengan DPI yang sama; titik halftone disalin persis, tidak di-resize. Gambar mentah (JPG / PNG dengan latar) diproses otomatis dengan pengaturan tab Desain.',
+                    'A gang sheet packs many print-ready designs on one film to save material. Use PNG files from Export (or Batch) at the same DPI; the halftone dots are copied exactly, never resized. Raw images (JPG / PNG with a background) are processed with the Design tab settings.')}
+                </p>
+                <div className="emptyacts">
+                  <button className="btn primary" type="button" disabled={!!adding || !!run} onClick={pickFiles}><Icon name="plus" /><span>{L('Tambah gambar…', 'Add images…')}</span></button>
+                  <button className="btn" type="button" disabled={!!adding || !!run || !addCurrent} onClick={addNow}><Icon name="image" /><span>{L('Desain sekarang', 'Current design')}</span></button>
+                </div>
+                <p className="emptynote">{L('atau seret file gambar ke jendela ini', 'or drop image files on this window')}</p>
+              </div>
             </div>
           )}
         </div>

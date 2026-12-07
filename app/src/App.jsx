@@ -14,6 +14,9 @@ import GangSheet from './GangSheet.jsx'
 import { UpdateBar, useUpdater } from './Updater.jsx'
 import { THEMES, applyTheme, onSystemTheme } from './theme.js'
 import { L, LANGS, getLang, setLang } from './i18n.js'
+import { ArtDtf, ArtSablon } from './art.jsx'
+import { RecentList, okRecent, MAX_RECENT } from './recent.jsx'
+import Shortcuts from './shortcuts.jsx'
 
 const PROJ_FILTERS = () => [{ name: L('Proyek StudioZea', 'StudioZea project'), extensions: ['szproj'] }]
 const IMG_FILTERS = () => [{ name: L('Gambar', 'Images'), extensions: ['png', 'jpg', 'jpeg', 'webp', 'tif', 'tiff', 'bmp'] }]
@@ -113,11 +116,17 @@ export default function App() {
   // the start page (DTF or sablon); skipped when the choice is remembered (config)
   const [home, setHome] = useState(true)
   const [rememberMode, setRememberMode] = useState(false)
+  // images and projects opened lately (start page, empty editor); kept in the config
+  const [recent, setRecent] = useState([])
+  const [keysOpen, setKeysOpen] = useState(false) // the keyboard shortcuts sheet
+  const closeKeys = useCallback(() => setKeysOpen(false), [])
   const [filmView, setFilmView] = useState(null) // sablon: film index shown, null = simulated print
   const [hiddenFilms, setHiddenFilms] = useState([]) // sablon: films switched off in the simulated print (indices)
   const [sec, setSec] = useState('gambar') // side panel section of the Desain tab
   const tabRef = useRef(tab)
   tabRef.current = tab
+  const homeRef = useRef(home)
+  homeRef.current = home
   const upd = useUpdater()
   // the result of "cek update" (the toolbar button has no room for text)
   useEffect(() => {
@@ -312,6 +321,7 @@ export default function App() {
           ? { inks: cfg.myInks.inks, baseAfter: Math.min(Math.max(cfg.myInks.baseAfter, 0), cfg.myInks.inks.length) } : null
         setMyInks(mine)
         setCatalogs(okCatalogs(cfg.katalog))
+        setRecent(okRecent(cfg.recent))
         // "Tinta saya" remembered: its inks (they are not part of the remembered look)
         setS((o) => (o.sepSet !== 'saya' ? o : mine ? { ...o, sepInks: mine.inks, sepBaseAfter: mine.baseAfter } : { ...o, sepSet: 'auto' }))
         if (Array.isArray(cfg.presets)) {
@@ -324,11 +334,23 @@ export default function App() {
   useEffect(() => {
     if (!loaded.current) return undefined
     const t = setTimeout(() => {
-      const text = JSON.stringify({ app: 'StudioZea', version: 1, settings: pickSettings(s, LOOK_KEYS), presets, theme, lang, startMode: rememberMode ? s.printMode : null, myInks, katalog: catalogs }, null, 1)
+      const text = JSON.stringify({ app: 'StudioZea', version: 1, settings: pickSettings(s, LOOK_KEYS), presets, theme, lang, startMode: rememberMode ? s.printMode : null, myInks, katalog: catalogs, recent }, null, 1)
       invoke('save_config', { text }).catch(() => {})
     }, 600)
     return () => clearTimeout(t)
-  }, [s, presets, theme, lang, rememberMode, myInks, catalogs])
+  }, [s, presets, theme, lang, rememberMode, myInks, catalogs, recent])
+
+  // ---------------------------------------------------------------- recently opened
+  const recentCur = useRef(null) // the entry of the file open now: its print type follows a switch
+  const addRecent = (e) => {
+    recentCur.current = e.path
+    setRecent((r) => [{ ...e, t: Date.now() }, ...r.filter((x) => x.path !== e.path)].slice(0, MAX_RECENT))
+  }
+  const removeRecent = (it) => setRecent((r) => r.filter((x) => x.path !== it.path))
+  useEffect(() => {
+    const cur = recentCur.current
+    if (cur) setRecent((r) => (r.some((x) => x.path === cur && x.mode !== s.printMode) ? r.map((x) => (x.path === cur ? { ...x, mode: s.printMode } : x)) : r))
+  }, [s.printMode])
 
   // ---------------------------------------------------------------- open image
   const sRef = useRef(s)
@@ -342,6 +364,8 @@ export default function App() {
   // keep every setting, crop and eraser strokes scaled along, as one undo step
   // opts.ai: the original of an AI result {path, k, result}
   // opts.restore: undo / redo brings this file back; the settings are already right
+  // opts.mode: open it as DTF / sablon (a recent file opens as it was last used)
+  // opts.recent === false: not added to the recent files (a project adds itself)
   const openPath = useCallback(async (path, opts = {}) => {
     setErr('')
     try {
@@ -360,6 +384,10 @@ export default function App() {
       const _src = { path, ai: opts.ai || null }
       setAiFrom(_src.ai)
       if (opts.restore) return true
+      if (!f) {
+        setTab('desain') // a new image is edited in the Design tab (also when opened from another tab)
+        if (opts.recent !== false) addRecent({ path, name: info.name, kind: 'img', image: path, mode: opts.mode || sRef.current.printMode })
+      }
       setLostSrc(null)
       if (f) {
         hist.current.t = 0 // its own step
@@ -371,7 +399,7 @@ export default function App() {
       // already that shirt: nothing changes, no message
       if (shirt && shirt.shirtType === before.shirtType && (shirt.shirtType !== 'warna' || shirt.shirtColor === before.shirtColor)) shirt = null
       freshHistory()
-      setS((o) => ({ ...o, ...(shirt || {}), crop: null, erase: [], rotate: 0, mirror: false, bgTolerance: null, bgPockets: null, ...(o.sepSet === 'saya' && myInksRef.current ? { sepInks: myInksRef.current.inks, sepBaseAfter: myInksRef.current.baseAfter } : { sepInks: [], sepBaseAfter: 0, ...(o.sepSet === 'saya' ? { sepSet: 'auto' } : {}) }), _src }))
+      setS((o) => ({ ...o, ...(shirt || {}), ...(opts.mode ? { printMode: opts.mode } : {}), crop: null, erase: [], rotate: 0, mirror: false, bgTolerance: null, bgPockets: null, ...(o.sepSet === 'saya' && myInksRef.current ? { sepInks: myInksRef.current.inks, sepBaseAfter: myInksRef.current.baseAfter } : { sepInks: [], sepBaseAfter: 0, ...(o.sepSet === 'saya' ? { sepSet: 'auto' } : {}) }), _src }))
       setMode('hasil')
       if (shirt) {
         const name = shirt.shirtType === 'hitam' ? L('Hitam', 'Black') : shirt.shirtType === 'putih' ? L('Putih', 'White') : L(`Warna ${shirt.shirtColor}`, `Colour ${shirt.shirtColor}`)
@@ -468,23 +496,28 @@ export default function App() {
       const from = image && proj.ai && typeof proj.ai.from === 'string' && (proj.ai.k === 2 || proj.ai.k === 4 || proj.ai.k === 8 || proj.ai.k === 16)
         ? await invoke('find_project_image', { project: path, image: proj.ai.from }) : null
       const orig = from ? { path: from, k: proj.ai.k, result: image } : null
-      if (image && !(await openPath(image, { autoShirt: false, ai: orig }))) return // the message is already shown
+      if (image && !(await openPath(image, { autoShirt: false, ai: orig, recent: false }))) return false // the message is already shown
       freshHistory()
       // a project saved before "Latar pintar" keeps the classic background removal, one
       // saved before the precise tone keeps the classic tone (same result)
-      setS({ ...mergeSettings({ ...DEFAULTS, bgSmart: !!(proj.settings && 'bgSmart' in proj.settings && proj.settings.bgSmart), tone: 'klasik' }, proj.settings, PROJECT_KEYS), _src: image ? { path: image, ai: orig } : sRef.current._src })
+      const ps = mergeSettings({ ...DEFAULTS, bgSmart: !!(proj.settings && 'bgSmart' in proj.settings && proj.settings.bgSmart), tone: 'klasik' }, proj.settings, PROJECT_KEYS)
+      setS({ ...ps, _src: image ? { path: image, ai: orig } : sRef.current._src })
+      setHome(false)
+      addRecent({ path, name: path.split(/[\\/]/).pop(), kind: 'proj', image: image || null, mode: ps.printMode })
       if (!image) {
         const msg = L(`Gambar proyek tidak ditemukan: ${proj.image}. Pengaturan sudah dimuat; buka gambarnya lewat "Buka gambar…".`, `Project image not found: ${proj.image}. The settings are loaded; open the image with "Open image…".`)
         setErr(msg)
         flash(msg)
       }
       else flash(L(`Proyek dibuka: ${path}`, `Project opened: ${path}`))
+      return true
     } catch (e) {
       const msg = e instanceof SyntaxError || String(e.message || e) === 'NOT_PROJECT'
         ? L('File proyek rusak atau bukan file proyek StudioZea (.szproj).', 'Damaged file or not a StudioZea project (.szproj).')
         : L(`Proyek tidak bisa dibuka: ${e.message || e}`, `Cannot open the project: ${e.message || e}`)
       setErr(msg)
       flash(msg)
+      return false
     }
   }, [openPath])
   const pickProject = async () => {
@@ -533,12 +566,14 @@ export default function App() {
       getCurrentWebview()
         .onDragDropEvent((ev) => {
           if (ev.payload.type === 'drop' && ev.payload.paths?.length) {
-            if (tabRef.current === 'batch') {
+            // on the start page a drop opens the file, whatever tab is behind it
+            const tabNow = homeRef.current ? 'desain' : tabRef.current
+            if (tabNow === 'batch') {
               const ims = ev.payload.paths.filter((x) => /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(x))
               if (ims.length) toBatchRef.current(ims)
               return
             }
-            if (tabRef.current === 'gang') {
+            if (tabNow === 'gang') {
               const ims = ev.payload.paths.filter((x) => /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(x))
               if (ims.length && gangAddRef.current) gangAddRef.current(ims)
               else flash(L('Di Gang sheet hanya gambar (PNG, JPG, TIFF, WebP) yang bisa ditambahkan.', 'Only images (PNG, JPG, TIFF, WebP) can be added to a gang sheet.'))
@@ -567,11 +602,22 @@ export default function App() {
   const chooseMode = (m) => {
     set({ printMode: m })
     setHome(false)
-    if (m === 'sablon') {
+  }
+  // also when a project or undo / redo changes the print type
+  useEffect(() => {
+    if (s.printMode === 'sablon') {
       setTab((v) => (v === 'gang' ? 'desain' : v))
-      if (sec === 'halftone') setSec('warna')
-    } else if (sec === 'warna') setSec('halftone')
+      setSec((v) => (v === 'halftone' ? 'warna' : v))
+    } else setSec((v) => (v === 'warna' ? 'halftone' : v))
     setFilmView(null)
+  }, [s.printMode])
+  // a recent file: opens as it was last used (DTF / sablon), in the Design tab
+  const openRecent = async (it) => {
+    const ok = it.kind === 'proj' ? await openProject(it.path) : await openPath(it.path, { mode: it.mode })
+    if (ok) return setTab('desain')
+    setErr('')
+    flash(L(`${it.name} tidak bisa dibuka lagi: mungkin sudah dipindah, diganti nama atau dihapus.`, `${it.name} cannot be opened any more: it may have been moved, renamed or deleted.`),
+      { label: L('Hapus dari daftar', 'Remove from the list'), run: () => removeRecent(it) })
   }
   // sablon: the separation settings take part in the result key
   const sablon = s.printMode === 'sablon'
@@ -883,14 +929,22 @@ export default function App() {
   // Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) undo/redo, Ctrl+O image, Ctrl+Shift+O project, Ctrl+S project, Ctrl+E export.
   // Zoom keys (Ctrl 0/1/+/-), Enter/Esc for crop and Space-pan live in CanvasViewer.
   const keys = useRef(null)
-  keys.current = { tab, undo, redo, pick, pickProject, saveProject, exportPng, canExport, imgPath, cropping, brushOn, toggleBrush, sizeBrush, setBrushOn }
+  keys.current = { tab, home, undo, redo, pick, pickProject, saveProject, exportPng, canExport, imgPath, cropping, brushOn, toggleBrush, sizeBrush, setBrushOn }
   useEffect(() => {
     const typing = (el) => el && (el.isContentEditable || el.tagName === 'TEXTAREA' ||
       (el.tagName === 'INPUT' && !['range', 'checkbox', 'radio', 'button'].includes(el.type)))
     const kd = (e) => {
       const k = keys.current
-      if (k.tab !== 'desain') return
+      // ? (or F1): the list of shortcuts, anywhere
+      if ((e.key === '?' || e.key === 'F1') && !e.ctrlKey && !e.metaKey && !e.altKey && !typing(e.target) && e.target?.tagName !== 'SELECT') {
+        e.preventDefault()
+        setKeysOpen(true)
+        return
+      }
+      if (k.tab !== 'desain' && !k.home) return
       const key = e.key.toLowerCase()
+      // the start page: only opening files
+      if (k.home && !((e.ctrlKey || e.metaKey) && !e.altKey && key === 'o')) return
       if (!(e.ctrlKey || e.metaKey || e.altKey)) {
         // eraser: E on/off, [ ] size, Esc done (like Photoshop)
         if (typing(e.target) || e.target?.tagName === 'SELECT') return
@@ -962,12 +1016,14 @@ export default function App() {
     if (p) toBatch(Array.isArray(p) ? p : [p])
   }
   const removeBatchFile = (p) => setBatch((b) => (b.running ? b : { ...b, files: b.files.filter((x) => x !== p), log: [], done: null }))
-  // small previews of the batch images (loaded one after the other, kept per path)
+  // small previews of the batch images and of the recent files on the start page / in the
+  // empty editor (loaded one after the other, kept per path)
   const [thumbs, setThumbs] = useState({})
   const thumbBusy = useRef(false)
+  const recentImgs = (home || (tab === 'desain' && !img) ? recent.map((r) => r.image).filter(Boolean) : []).join('\n')
   useEffect(() => {
     if (thumbBusy.current) return
-    const todo = batch.files.filter((p) => !(p in thumbs))
+    const todo = [...new Set([...batch.files, ...(recentImgs ? recentImgs.split('\n') : [])])].filter((p) => !(p in thumbs))
     if (!todo.length) return
     thumbBusy.current = true
     ;(async () => {
@@ -983,7 +1039,7 @@ export default function App() {
       thumbBusy.current = false
       setThumbs((t) => ({ ...t }))
     })()
-  }, [batch.files, thumbs])
+  }, [batch.files, thumbs, recentImgs])
   const pickBatchDir = async () => {
     const p = await open({ directory: true, multiple: false, defaultPath: batch.dir || undefined })
     if (p) setBatch((b) => ({ ...b, dir: Array.isArray(p) ? p[0] : p }))
@@ -1076,6 +1132,7 @@ export default function App() {
   const topbar = (
     <header className="topbar">
       <button type="button" className="logo" title={L('Beranda: pilih DTF atau sablon', 'Home: choose DTF or screen printing')} onClick={() => setHome(true)}><img src={logoMark} alt="" className="logo-mark" />StudioZea</button>
+      {!home && (<>
       <div className="modeswitch" title={L('Jenis cetak. Pindah kapan saja: gambar, crop dan coretan tetap.', 'Print type. Switch any time: image, crop and strokes stay.')}>
         <Seg value={s.printMode} onChange={chooseMode} options={[['dtf', 'DTF'], ['sablon', L('Sablon', 'Screen print')]]} />
       </div>
@@ -1119,6 +1176,7 @@ export default function App() {
           </button>
         ))}
       </nav>
+      </>)}
       <span className="grow" />
       <Menu icon="gear" title={L('Pengaturan: tema, bahasa, AI', 'Settings: theme, language, AI')} align="right">
         <p className="menuhead">{L('Tampilan', 'Theme')}</p>
@@ -1150,6 +1208,8 @@ export default function App() {
             <> <button className="link" type="button" title={aiDev.reason} onClick={() => invoke('ai_device_retry').then(refreshAiDev)}>{L('coba lagi', 'retry')}</button></>
           )}
         </p>
+        <hr />
+        <button type="button" data-close onClick={() => setKeysOpen(true)}><Icon name="keyboard" /><span>{L('Pintasan keyboard', 'Keyboard shortcuts')}</span><kbd>?</kbd></button>
       </Menu>
       <button type="button" className={upd.st.phase === 'ada' ? 'tb icon upd' : 'tb icon'}
         title={`StudioZea v${upd.version}${upd.st.phase === 'ada' ? L(` · versi ${upd.st.version} tersedia, klik untuk update`, ` · version ${upd.st.version} available, click to update`) : L(' · cek update', ' · check for updates')}`}
@@ -1161,37 +1221,53 @@ export default function App() {
     </header>
   )
 
+  const keySheet = keysOpen && <Shortcuts onClose={closeKeys} />
   if (home) {
     return (
       <div className="shell">
         {topbar}
         <div className="home">
-          <h1>StudioZea</h1>
-          <p className="lead">{L('Pilih jenis cetak', 'Choose the print type')}</p>
-          <div className="homecards">
-            <button type="button" className={s.printMode === 'dtf' ? 'homecard on' : 'homecard'} onClick={() => chooseMode('dtf')}>
-              <Icon name="layers" size={34} />
-              <b>DTF</b>
-              <span>{L('Film transfer: halftone, underbase putih otomatis, tekstur vintage, export PNG siap cetak, export banyak, gang sheet.', 'Film transfer: halftone, automatic white underbase, vintage textures, print-ready PNG, batch export, gang sheet.')}</span>
-            </button>
-            <button type="button" className={s.printMode === 'sablon' ? 'homecard on' : 'homecard'} onClick={() => chooseMode('sablon')}>
-              <Icon name="dots" size={34} />
-              <b>{L('Sablon (separasi warna)', 'Screen printing (colour separation)')}</b>
-              <span>{L('Pecah warna jadi film per tinta: underbase, warna, highlight putih, simulasi hasil cetak, tanda registrasi dan urutan cetak.', 'Split the colours into one film per ink: underbase, colours, highlight white, simulated print, registration marks and print order.')}</span>
-            </button>
+          <div className="homewrap">
+            <div className="hero">
+              <img src={logoMark} alt="" className="heromark" />
+              <div>
+                <h1>StudioZea</h1>
+                <p className="lead">{L('Desain kaos jadi file cetak DTF atau film sablon, siap kirim ke mesin.', 'T-shirt designs into DTF print files or screen printing films, ready for the press.')}</p>
+              </div>
+            </div>
+            <h2 className="homelabel">{L('Pilih jenis cetak', 'Choose the print type')}</h2>
+            <div className="homecards">
+              <button type="button" className={s.printMode === 'dtf' ? 'homecard on' : 'homecard'} onClick={() => chooseMode('dtf')}>
+                <span className="hc-art"><ArtDtf /></span>
+                <span className="hc-body">
+                  <b>DTF</b>
+                  <span>{L('Film transfer: halftone, underbase putih otomatis, tekstur vintage, export PNG siap cetak, export banyak, gang sheet.', 'Film transfer: halftone, automatic white underbase, vintage textures, print-ready PNG, batch export, gang sheet.')}</span>
+                </span>
+              </button>
+              <button type="button" className={s.printMode === 'sablon' ? 'homecard on' : 'homecard'} onClick={() => chooseMode('sablon')}>
+                <span className="hc-art"><ArtSablon /></span>
+                <span className="hc-body">
+                  <b>{L('Sablon (separasi warna)', 'Screen printing (colour separation)')}</b>
+                  <span>{L('Pecah warna jadi film per tinta: underbase, warna, highlight putih, simulasi hasil cetak, tanda registrasi dan urutan cetak.', 'Split the colours into one film per ink: underbase, colours, highlight white, simulated print, registration marks and print order.')}</span>
+                </span>
+              </button>
+            </div>
+            <div className="homeacts">
+              <button className="btn" type="button" onClick={pick}><Icon name="image" /><span>{L('Buka gambar…', 'Open image…')}</span></button>
+              <button className="btn" type="button" onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span></button>
+              <span className="homenote">{L('atau seret gambar / proyek ke jendela ini', 'or drop an image / project on this window')}</span>
+            </div>
+            {img && <p className="small homeopen">{L(`Gambar terbuka: ${img.name}. Pilih jenis cetak untuk melanjutkan.`, `Open image: ${img.name}. Choose a print type to continue.`)}</p>}
+            <RecentList items={recent} thumbs={thumbs} onOpen={openRecent} onRemove={removeRecent} />
+            <label className="remember">
+              <input type="checkbox" checked={rememberMode} onChange={(e) => setRememberMode(e.target.checked)} />
+              <span>{L('Ingat pilihan saya (langsung dibuka berikutnya; halaman ini tetap bisa dibuka lewat logo StudioZea)', 'Remember my choice (open it directly next time; this page stays one click away on the StudioZea logo)')}</span>
+            </label>
+            {toastEl}
           </div>
-          <label className="remember">
-            <input type="checkbox" checked={rememberMode} onChange={(e) => setRememberMode(e.target.checked)} />
-            <span>{L('Ingat pilihan saya (langsung dibuka berikutnya; halaman ini tetap bisa dibuka lewat logo StudioZea)', 'Remember my choice (open it directly next time; this page stays one click away on the StudioZea logo)')}</span>
-          </label>
-          <div className="btnrow homebtns">
-            <button className="btn" type="button" onClick={pick}><Icon name="image" /><span>{L('Buka gambar…', 'Open image…')}</span></button>
-            <button className="btn" type="button" onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span></button>
-          </div>
-          {img && <p className="small">{L(`Gambar terbuka: ${img.name}. Pilih jenis cetak untuk melanjutkan.`, `Open image: ${img.name}. Choose a print type to continue.`)}</p>}
-          {toastEl}
         </div>
         <UpdateBar u={upd} />
+        {keySheet}
       </div>
     )
   }
@@ -1203,6 +1279,7 @@ export default function App() {
         <GangSheet s={s} set={set} items={gangItems} setItems={setGangItems} pins={gangPins} setPins={setGangPins} job={job} tabs={null} flash={flash} toast={toast} addCurrent={addCurrentToGang}
           run={gangRun} setRun={setGangRun} runErr={gangErr} setRunErr={setGangErr} addRef={gangAddRef} />
         <UpdateBar u={upd} />
+        {keySheet}
       </div>
     )
   }
@@ -1292,8 +1369,20 @@ export default function App() {
       )}
       <Viewer img={img} res={res} mode={mode} ov={sablon ? { ...ov, result: ov[sepKind] } : ov} vgen={sablon && res ? `${res.gen}/${sepKind}` : undefined}
         backdrop={sablon && filmView != null && mode !== 'asli' ? '#ffffff' : backdrop === 'grid' ? 'grid' : shirtCss(s)} fetchTile={sablon ? fetchSep : fetchTile} fetchOrig={fetchOrig}
-        cropping={cropping && mode === 'asli'} crop={s.crop} setCrop={(c) => set({ crop: c })} onCropExit={() => setCropping(false)} onOpen={pick} viewer={viewer} onView={setView}
-        brush={brushView} strokes={s.erase} hatch={hatch} />
+        cropping={cropping && mode === 'asli'} crop={s.crop} setCrop={(c) => set({ crop: c })} onCropExit={() => setCropping(false)} viewer={viewer} onView={setView}
+        brush={brushView} strokes={s.erase} hatch={hatch} empty={(
+          <div className="emptycard">
+            <span className="emptyico"><Icon name="image" size={26} /></span>
+            <h2>{sablon ? L('Buka desain untuk dipisah jadi film', 'Open a design to separate into films') : L('Buka desain untuk dicetak DTF', 'Open a design to print with DTF')}</h2>
+            <p>{L('PNG, JPG, WebP, TIFF · desain dengan background hitam, putih, warna rata, atau transparan.', 'PNG, JPG, WebP, TIFF · designs on black, white, flat colour or transparent backgrounds.')}</p>
+            <div className="emptyacts">
+              <button className="btn primary" type="button" onClick={pick}><Icon name="image" /><span>{L('Buka gambar…', 'Open image…')}</span></button>
+              <button className="btn" type="button" onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span></button>
+            </div>
+            <p className="emptynote">{L('atau seret gambar / proyek ke sini · beberapa gambar sekaligus masuk ke Export banyak', 'or drop an image / project here · several images at once go to Batch export')}</p>
+            <RecentList items={recent.slice(0, 4)} thumbs={thumbs} onOpen={openRecent} onRemove={removeRecent} />
+          </div>
+        )} />
       <div className="statusbar">
         {busyAll ? (
           <span className="busy">
@@ -1309,7 +1398,9 @@ export default function App() {
             {mode === 'asli' ? `x ${Math.floor(view.x)} y ${Math.floor(view.y)} px` : res ? `x ${(view.x / res.dpi * 2.54).toFixed(2)} y ${(view.y / res.dpi * 2.54).toFixed(2)} cm` : ''}
           </span>
         )}
-        <Help text={L('Roda mouse = zoom · tarik atau Spasi + tarik = geser · klik ganda = 100 % · Ctrl 0 = pas layar · Ctrl Z / Ctrl Y = batal / ulangi · E = penghapus', 'Mouse wheel = zoom · drag or Space + drag = pan · double-click = 100 % · Ctrl 0 = fit · Ctrl Z / Ctrl Y = undo / redo · E = eraser')} />
+        <button type="button" className="sbtn" title={L('Semua pintasan keyboard dan mouse', 'All keyboard and mouse shortcuts')} onClick={() => setKeysOpen(true)}>
+          <Icon name="keyboard" size={14} /><span>{L('Pintasan', 'Shortcuts')}</span><kbd>?</kbd>
+        </button>
       </div>
     </main>
   )
@@ -1354,7 +1445,7 @@ export default function App() {
     : s.bg === 'warna' ? L('Warna latar: paksa hapus warna yang ada di tepi gambar.', 'Force: remove the colour at the image edge.') : L('Tidak: gambar dipakai apa adanya.', 'Off: the image is used as it is.')
   const sectionGambar = (
     <>
-      <button className="btn primary wide" onClick={pick} type="button" title="PNG / JPG / TIFF / WebP (Ctrl O)">
+      <button className="btn wide" onClick={pick} type="button" title="PNG / JPG / TIFF / WebP (Ctrl O)">
         <Icon name="image" /><span>{img ? L('Ganti gambar…', 'Change image…') : L('Buka gambar…', 'Open image…')}</span>
       </button>
       {img && <p className="small">{img.name} · {img.w}×{img.h} px{img.has_alpha && !img.opaque ? L(' · transparan', ' · transparent') : ''}</p>}
@@ -2234,11 +2325,15 @@ export default function App() {
           )}
         </div>
       ) : (
-        <div className="viewer empty" onClick={pickBatchFiles}>
-          <div>
-            <Icon name="files" size={40} />
-            <p className="big">{L('Pilih atau seret banyak gambar ke sini', 'Choose or drop many images here')}</p>
-            <p className="small">{sablon ? L('Mode Sablon: setiap gambar dipisah jadi film dengan pengaturan tab Desain.', 'Sablon mode: each image is separated into films with the Design tab settings.') : L('Mode DTF: setiap gambar dibuat file cetak dengan pengaturan tab Desain.', 'DTF mode: each image becomes a print file with the Design tab settings.')}</p>
+        <div className="viewer empty">
+          <div className="emptycard">
+            <span className="emptyico"><Icon name="files" size={26} /></span>
+            <h2>{L('Export banyak gambar sekaligus', 'Export many images at once')}</h2>
+            <p>{sablon ? L('Mode Sablon: setiap gambar dipisah jadi film dengan pengaturan tab Desain.', 'Sablon mode: each image is separated into films with the Design tab settings.') : L('Mode DTF: setiap gambar dibuat file cetak dengan pengaturan tab Desain.', 'DTF mode: each image becomes a print file with the Design tab settings.')}</p>
+            <div className="emptyacts">
+              <button className="btn primary" type="button" onClick={pickBatchFiles}><Icon name="plus" /><span>{L('Pilih gambar…', 'Choose images…')}</span></button>
+            </div>
+            <p className="emptynote">{L('atau seret banyak file gambar ke jendela ini', 'or drop many image files on this window')}</p>
           </div>
         </div>
       )}
@@ -2315,6 +2410,7 @@ export default function App() {
         {tab === 'batch' ? sideBatch : sideDesain}
       </div>
       <UpdateBar u={upd} />
+      {keySheet}
     </div>
   )
 }
@@ -2492,17 +2588,8 @@ function TexturePicker({ layer, onChange }) {
 }
 
 // ------------------------------------------------------------------ viewer
-function Viewer({ img, res, mode, ov, vgen, backdrop, fetchTile, fetchOrig, cropping, crop, setCrop, onCropExit, onOpen, viewer, onView, brush, strokes, hatch }) {
-  if (!img) {
-    return (
-      <div className="viewer empty" onClick={onOpen}>
-        <div>
-          <p className="big">{L('Buka atau seret gambar ke sini', 'Open or drop an image here')}</p>
-          <p className="small">{L('PNG, JPG, WebP, TIFF · desain dengan background hitam, putih, warna rata, atau transparan', 'PNG, JPG, WebP, TIFF · designs on black, white, flat colour or transparent backgrounds')}</p>
-        </div>
-      </div>
-    )
-  }
+function Viewer({ img, res, mode, ov, vgen, backdrop, fetchTile, fetchOrig, cropping, crop, setCrop, onCropExit, viewer, onView, brush, strokes, hatch, empty }) {
+  if (!img) return <div className="viewer empty">{empty}</div>
   if (mode === 'asli' || !res) {
     return (
       <CanvasViewer ref={viewer} w={img.w} h={img.h} gen={`o${img.id}`} overview={{ source: ov.orig }} fetchTile={fetchOrig}
