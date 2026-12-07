@@ -234,9 +234,9 @@ fn psd_has_a_spot_channel_per_film_with_its_name_and_colour() {
     let rlen = be32(&b, o);
     let res = &b[o + 4..o + 4 + rlen];
     o += 4 + rlen;
-    // resources: 1006 names, 1077 display info (spot, the ink colour)
+    // resources: 1006 names, 1053 channel ids, 1077 display info (spot, the ink colour)
     let mut r = 0;
-    let (mut names, mut disp) = (None, None);
+    let (mut names, mut ids, mut disp) = (None, None, None);
     while r < res.len() {
         assert_eq!(&res[r..r + 4], b"8BIM");
         let id = be16(res, r + 4);
@@ -244,6 +244,7 @@ fn psd_has_a_spot_channel_per_film_with_its_name_and_colour() {
         let data = &res[r + 12..r + 12 + size];
         match id {
             1006 => names = Some(data.to_vec()),
+            1053 => ids = Some(data.to_vec()),
             1077 => disp = Some(data.to_vec()),
             _ => {}
         }
@@ -251,6 +252,11 @@ fn psd_has_a_spot_channel_per_film_with_its_name_and_colour() {
     }
     let names = names.unwrap();
     assert_eq!(names[0] as usize, "1 Tinta ü 0".chars().count());
+    // one id per spot channel, none 0 (an id of 0 would make the first a transparency mask)
+    let ids: Vec<usize> = ids.unwrap().chunks(4).map(|c| be32(c, 0)).collect();
+    assert_eq!(ids.len(), fs.len());
+    assert!(ids.iter().all(|&v| v > 0));
+    assert!((1..ids.len()).all(|i| !ids[..i].contains(&ids[i])), "unique");
     let disp = disp.unwrap();
     assert_eq!(be32(&disp, 0), 1);
     for (i, f) in fs.iter().enumerate() {

@@ -858,6 +858,11 @@ pub fn write_psd(path: &Path, sheets: &[Sheet], spots: &[SpotChannel], bg: [u8; 
         }
         block(1006, &pas);
         block(1045, &uni);
+        // 1053 an id per channel, as Photoshop writes: readers take a channel with id 0, or
+        // a file with no ids, as the composite's transparency. Non-zero and above the small
+        // numbers GIMP gives its own layers (it keeps these ids as tattoos).
+        let ids: Vec<u8> = (0..spots.len()).flat_map(|i| (1001 + i as u32).to_be_bytes()).collect();
+        block(1053, &ids);
         // 1077 display info: each channel a spot colour (RGB), its solidity
         let mut di = 1u32.to_be_bytes().to_vec();
         for s in spots {
