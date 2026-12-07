@@ -500,6 +500,13 @@ struct Model {
     /// smallest coverage that prints (smaller dots are cleaned from the film): the
     /// model counts less as nothing, so the solver picks mixes that really print
     cmin: f32,
+    /// the precise tone: largest coverage that prints with holes; more counts as solid
+    /// (1 = off). A hole smaller than the smallest printable one fills with ink on the
+    /// press, and the precise tone's films would print it as the smallest hole in a
+    /// share of the cells: pinholes of base or bare shirt in a flat colour, for a
+    /// shade of difference. A flat colour prints solid, as in a hand separation (see
+    /// `round_holes`)
+    cmax: f32,
     /// grayscale: only the lightness is matched
     gray: bool,
 }
@@ -519,6 +526,7 @@ impl Model {
             hl: None,
             whites_nested: false,
             cmin: 0.0,
+            cmax: 1.0,
             gray: false,
         }
     }
@@ -631,12 +639,15 @@ impl Model {
         acc
     }
 
-    /// coverage as it prints: below the smallest printable dot nothing
+    /// coverage as it prints: below the smallest printable dot nothing, past the
+    /// smallest printable hole solid
     #[inline]
     fn eff(&self, v: f32) -> f32 {
         let v = v.clamp(0.0, 1.0);
         if v < self.cmin {
             0.0
+        } else if v > self.cmax {
+            1.0
         } else {
             v
         }
@@ -717,6 +728,14 @@ impl Model {
     /// dots of different films falling independently of each other
     #[inline]
     fn mix(&self, u: f32, c: &[f32]) -> [f32; 3] {
+        if self.cmax < 1.0 {
+            // the precise tone: a hole too small to print counts as solid here too
+            let top = |v: f32| if v > self.cmax { 1.0 } else { v };
+            return self.print(|k| match k {
+                None => top(u),
+                Some(k) => top(c[k]),
+            });
+        }
         self.print(|k| match k {
             None => u,
             Some(k) => c[k],
@@ -1294,13 +1313,20 @@ impl Exact {
             }
         });
         let keys: Vec<usize> = (0..1usize << 21).into_par_iter().filter(|&k| used[k].load(Ordering::Relaxed)).collect();
+        // the precise tone: solved as if every hole printed, then rounded
+        let mc = Model { cmax: 1.0, ..m.clone() };
         let sols: Vec<Vec<f32>> = keys
             .par_iter()
             .map(|&k| {
                 let c = [(k >> 14) & 127, (k >> 7) & 127, k & 127].map(|v| v as f32 / 127.0);
                 let mut x = vec![0f32; vars];
                 lut.at(c, &mut x);
-                refine(m, m.target(c), x)
+                let x = refine(&mc, m.target(c), x);
+                if m.cmax < 1.0 {
+                    round_holes(m, m.target(c), x)
+                } else {
+                    x
+                }
             })
             .collect();
         let mut slot = vec![0u32; 1 << 21];
@@ -1443,8 +1469,8 @@ impl FadeScales {
                 tidy(a)
             });
         // the films print every coverage (the smallest dot in a share of the cells),
-        // so a fade is judged without the smallest-dot limit
-        let mf = Model { cmin: 0.0, ..m.clone() };
+        // so a fade is judged without the smallest-dot and smallest-hole limits
+        let mf = Model { cmin: 0.0, cmax: 1.0, ..m.clone() };
         let scales = codes
             .par_iter()
             .map_init(
@@ -1470,6 +1496,41 @@ impl FadeScales {
             None => [(a >= 0.5) as u8 as f32; 2],
         }
     }
+}
+
+/// the precise tone: a coverage past the smallest printable hole prints solid
+/// (`Model::cmax`). The mix is found as if such holes printed; each coverage between
+/// then goes up to solid, or down to the smallest hole where that prints closer, the
+/// other coverages are refined to make up for it, and all are kept as they print.
+/// Solved with the step from the start, coordinate descent stalled just below it: a
+/// flat blue printed as 87 % blue over 90 % base (black and white specks in every
+/// cell) instead of solid. Without the refining, the dark shading of photos on a
+/// white shirt printed further off than with every hole printed; with it, closer
+fn round_holes(m: &Model, t: [f32; 3], mut x: Vec<f32>) -> Vec<f32> {
+    let zone: Vec<usize> = (0..x.len()).filter(|&v| x[v] > m.cmax && x[v] < 1.0).collect();
+    if zone.is_empty() {
+        return x;
+    }
+    for &v in &zone {
+        x[v] = 1.0;
+    }
+    let mut f = cost(m, &x, t);
+    for &v in &zone {
+        x[v] = m.cmax;
+        let g = cost(m, &x, t);
+        if g < f {
+            f = g;
+        } else {
+            x[v] = 1.0;
+        }
+    }
+    let mut x = refine(m, t, x);
+    for v in x.iter_mut() {
+        if *v > m.cmax {
+            *v = 1.0;
+        }
+    }
+    x
 }
 
 /// a few coordinate-descent sweeps from `x` (see `solve`)
@@ -2177,6 +2238,8 @@ fn model_of(shirt: [f32; 3], base: Option<f32>, used: &[Ink], base_after: usize,
         // (CMYK: both on the white angle, between the process angles)
         m.white_free |= sep.ink_set == InkSet::Cmyk;
         m.whites_nested = true;
+        // a flat colour prints solid: no pinholes smaller than the smallest dot
+        m.cmax = 1.0 - m.cmin;
     }
     if sep.method == Method::Simulasi {
         match sep.dot_style {
@@ -2232,7 +2295,9 @@ fn coverages(p: &Prepared, alpha: &[f32], solid: Option<&Vec<f32>>, m: &Model, u
             return cov;
         }
         Method::Simulasi => {
-            let lut = Lut::build(m);
+            // solved as if every coverage printed, then the holes too small to print
+            // rounded (`round_holes`)
+            let lut = Lut::build(&Model { cmax: 1.0, ..m.clone() });
             let exact = Exact::build(p, alpha, m, &lut);
             let scales = fade.map(|sh| FadeScales::build(p, alpha, m, &exact, sh));
             let edges = if scales.is_some() && m.base.is_some() && choke_px(sep, dpi) > 0 { edge_shares(alpha, w, h, dpi / sep.lpi) } else { None };

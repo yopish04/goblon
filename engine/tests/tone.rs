@@ -189,8 +189,10 @@ fn sablon_precise_tone_matches_the_design() {
 /// on a black shirt: the light printed is coverage x the ink's opacity). A white design
 /// fading in: every opacity, the light end too, far below the smallest printable dot
 /// (that dot in a share of the cells). Opaque greys: the solver makes no colour of
-/// sparse specks of a light ink on a dark shirt (grainy close up; a hand separation
-/// does the same), so they are exact from the smallest dot up
+/// sparse specks of a light ink on a dark shirt, nor of sparse pinholes in a solid ink
+/// (grainy close up; a hand separation does the same), so they are exact from the
+/// smallest dot to the smallest hole, and beyond print nothing / solid or that dot /
+/// hole in every cell
 #[test]
 fn sablon_precise_films_print_their_coverage() {
     let (n, pw, h) = (11usize, 90usize, 300usize);
@@ -221,9 +223,6 @@ fn sablon_precise_films_print_their_coverage() {
         for i in 1..n - 1 {
             let g = i as f32 / (n - 1) as f32;
             let want = (lin(g) / f.ink.opacity).min(1.0) as f64;
-            if !fade && want < dot + 0.02 {
-                continue;
-            }
             let mut c = 0f64;
             let mut cnt = 0f64;
             for y in 30..h - 30 {
@@ -233,8 +232,15 @@ fn sablon_precise_films_print_their_coverage() {
                 }
             }
             let got = c / cnt;
-            println!("{} {g:.1}: wanted {want:.3}, film {got:.3}", if fade { "fade" } else { "grey" });
-            assert!((got - want).abs() < 0.015, "{} {g}: wanted {want:.3}, film {got:.3}", if fade { "fade" } else { "grey" });
+            let kind = if fade { "fade" } else { "grey" };
+            println!("{kind} {g:.1}: wanted {want:.3}, film {got:.3}");
+            if !fade && (want < dot + 0.02 || want > 1.0 - dot - 0.02) {
+                // past the smallest dot / hole: never a share of the cells only
+                let sparse = (0.005..dot - 0.015).contains(&got) || (1.0 - dot + 0.015..0.995).contains(&got);
+                assert!(!sparse, "{kind} {g}: film {got:.3} (smallest dot {dot:.3})");
+                continue;
+            }
+            assert!((got - want).abs() < 0.015, "{kind} {g}: wanted {want:.3}, film {got:.3}");
         }
     }
 }
