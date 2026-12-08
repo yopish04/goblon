@@ -1,8 +1,20 @@
-Versi 0.2.3: output film sablon lebih rapi: ZIP, PDF, PSD, lembar info, dan pilihan tanda register.
+Versi 0.2.4: nada warna Presisi (warna cetak sama dengan desain di layar), proses 2-3x lebih cepat, halaman awal dengan file terakhir.
 
-Output film (Sablon, tab Warna > Output film)
-- Format: ZIP (film PNG + simulasi + lembar info dalam satu file), PNG terpisah, PDF (lembar info + satu halaman per film di ukuran asli, siap cetak film) atau PSD (spot channel per film dengan nama dan warna tinta, plus lembar info PDF).
-- Lembar info: gambar simulasi, ukuran desain dan film, DPI, LPI dan sudut, saran mesh, warna kaos, tabel tinta (urutan, warna, hex, cakupan, sudut titik) dan catatan cara cetak.
-- Tanda register: pilih posisi (tengah atas, bawah, kiri, kanan) dan tanda sudut di keempat pojok desain; bentuk lingkaran + silang, silang, target, kotak atau berlian; ukuran dan tebal garis dalam mm.
-- Peringatan bila tepi film terlalu kecil untuk tanda register, dengan tombol untuk memakai tepi yang cukup.
-- Label film (nomor, tinta, hex, LPI dan sudut) tidak lagi menimpa tanda register.
+Nada warna Presisi (DTF dan Sablon)
+- Pilihan baru "Nada warna": Presisi (bawaan) atau Klasik. Presisi menghitung ukuran titik dari cahaya, seperti mata mencampur titik dan kaos dari jarak lihat, jadi warna cetak sama dengan desain di layar. Abu-abu tengah, warna gelap, bayangan, glow dan pinggiran lembut tidak lagi tercetak lebih terang.
+- Nada paling terang dan paling gelap menjadi titik kecil berukuran minimum yang jarang, jadi ujung gradasi tidak terpotong mendadak.
+- Sablon: film dikalibrasi supaya setiap nada tercetak sesuai hitungan. Fade dan glow mengikuti desain, dan warna padat tetap padat (tanpa bintik lubang kecil).
+- Klasik tetap ada, dengan hasil sama persis seperti versi sebelumnya. Proyek yang disimpan sebelum versi ini tetap dibuka dengan Klasik.
+- Pratinjau saat diperkecil mencampur titik sebagai cahaya, seperti hasil cetak dilihat dari jauh.
+
+Lebih cepat
+- Export DTF 2-3x lebih cepat, sablon 1,4-2,6x lebih cepat.
+- File PNG hasil export kira-kira separuh ukuran sebelumnya, dengan piksel yang sama persis.
+
+Tampilan
+- Warna tampilan lebih tenang, mengikuti warna logo.
+- Halaman awal dan editor kosong menampilkan gambar dan proyek yang terakhir dibuka. Satu klik membukanya lagi sebagai DTF atau Sablon, sesuai pemakaian terakhir.
+- Daftar pintasan keyboard: tekan ? atau F1, atau klik tombol Pintasan di status bar.
+
+PSD sablon
+- Setiap spot channel diberi nomor seperti buatan Photoshop, jadi file terbaca benar di Photoshop, GIMP, PhotoCraft dan program lain. Sebelumnya ada program yang menganggap channel pertama (underbase) sebagai transparansi.
