@@ -2312,7 +2312,8 @@ export default function App() {
         {!sablon && <button className="link testsheet" onClick={makeTestSheet} type="button" title={L('22 × 30 cm: grid LPI × bentuk titik, tes titik/lubang minimum, chart warna', '22 × 30 cm: LPI × dot shape grid, min. dot/hole test, colour chart')}>
           <Icon name="sheet" size={13} /><span>{L('Lembar uji cetak', 'Test print sheet')} ({s.shirtType === 'putih' ? L('kaos putih', 'white shirt') : L('kaos hitam', 'black shirt')}, {s.dpi} DPI)…</span>
         </button>}
-        {toastEl}
+        {/* an error is already in the alerts above (the start page shows it only here) */}
+        {toast !== err && toastEl}
       </footer>
     </aside>
   )
