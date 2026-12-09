@@ -12,7 +12,9 @@ tekstur sendiri.
 
 Batas ukuran (memori tab browser): gambar sumber 36 Mpx, cetak DTF 200 Mpx, separasi
 sablon 40 Mpx. Di atas itu muncul pesan untuk mengecilkan ukuran atau memakai aplikasi
-desktop.
+desktop. Bila memori browser tetap habis di bawah batas itu (HP, tab lain yang berat),
+mesin dimulai ulang sendiri dengan gambar yang sama dan muncul pesan untuk mengecilkan
+lebar atau DPI.
 
 ## Multi-inti
 
@@ -93,6 +95,8 @@ header, jadi di sana mesin hanya memakai satu inti.
 - `wasm/`: crate Rust `studiozea-web` (perintah mesin untuk browser, port dari
   `app/src-tauri/src/lib.rs`; pesan, lembar info dan nama file disamakan)
 - `src/worker.js`: Web Worker yang menjalankan mesin, render per pita di sela pesan
+- `src/rayon-helper.js`: Web Worker untuk tiap inti di mode multi-inti (dari
+  wasm-bindgen-rayon, ditambah laporan bila satu inti berhenti)
 - `src/bridge.js`: pengganti perintah Tauri (`invoke`, event, file, unduhan)
 - `src/shims/`: pengganti modul `@tauri-apps/*` (alias di `app/vite.web.config.js`)
 - `app/src/platform.js`: penanda `WEB` untuk bagian UI yang berbeda di versi web

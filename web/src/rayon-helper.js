@@ -18,8 +18,14 @@ function waitForMsgType(target, type) {
 
 // a core: instantiate the engine on the shared memory, then run rayon's work loop
 waitForMsgType(self, 'wasm_bindgen_worker_init').then(async ({ init, receiver, channel }) => {
-  const pkg = await import('../pkg-mt/studiozea_web.js')
-  await pkg.default(init)
+  let pkg
+  try {
+    pkg = await import('../pkg-mt/studiozea_web.js')
+    await pkg.default(init)
+  } catch (e) {
+    postMessage({ type: 'wasm_bindgen_worker_ready', error: String(e && e.message ? e.message : e) })
+    return
+  }
   postMessage({ type: 'wasm_bindgen_worker_ready' })
   try {
     pkg.wbg_rayon_start_worker(receiver)
@@ -33,7 +39,9 @@ waitForMsgType(self, 'wasm_bindgen_worker_init').then(async ({ init, receiver, c
 // (https://bugzilla.mozilla.org/show_bug.cgi?id=1702191)
 let _workers
 
-/** called by the engine (`initThreadPool`) in the engine worker: one worker per core */
+/** called by the engine (`initThreadPool`) in the engine worker: one worker per core.
+ * A core that cannot start fails it (the engine then runs on one core, web/src/worker.js)
+ * instead of leaving it waiting for that core. */
 export async function startWorkers(module, memory, builder) {
   if (builder.numThreads() === 0) throw new Error('num_threads must be > 0.')
   const workerInit = {
@@ -43,13 +51,22 @@ export async function startWorkers(module, memory, builder) {
     // set by web/src/worker.js
     channel: self.szEngineChannel,
   }
-  _workers = await Promise.all(
-    Array.from({ length: builder.numThreads() }, async () => {
-      const worker = new Worker(import.meta.url, { type: 'module' })
-      worker.postMessage(workerInit)
-      await waitForMsgType(worker, 'wasm_bindgen_worker_ready')
-      return worker
-    }),
-  )
+  const started = []
+  try {
+    _workers = await Promise.all(
+      Array.from({ length: builder.numThreads() }, () => {
+        const worker = new Worker(import.meta.url, { type: 'module' })
+        started.push(worker)
+        return new Promise((resolve, reject) => {
+          worker.addEventListener('error', (e) => reject(new Error(e.message || 'a core did not start')))
+          waitForMsgType(worker, 'wasm_bindgen_worker_ready').then((d) => (d.error ? reject(new Error(d.error)) : resolve(worker)))
+          worker.postMessage(workerInit)
+        })
+      }),
+    )
+  } catch (e) {
+    for (const w of started) w.terminate()
+    throw e
+  }
   builder.build()
 }

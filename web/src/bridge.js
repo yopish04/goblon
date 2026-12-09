@@ -76,22 +76,32 @@ function saveConfig(text) {
 
 // ---------------------------------------------------------------- the worker
 let worker = null
+let alive = false // the worker's engine started (engine-ready)
 let cores = null // the multi-core engine's BroadcastChannel: a core that stopped
 let seq = 0
 const pending = new Map() // request id -> {resolve, reject}
 let opened = null // the File open in the engine: opened again if the worker has to restart
+let reopen = Promise.resolve() // that opening: the commands after a restart wait for it
+let reopening = false
 let lastGen = 0 // generation of the last processed print (its render-error after a crash)
 
 function start() {
-  worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
-  worker.onmessage = (e) => {
+  const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
+  worker = w
+  alive = false
+  w.onmessage = (e) => {
+    if (w !== worker) return // from an engine that was stopped
     const m = e.data
     if (m.event === 'engine-ready') {
+      alive = true
       console.info(`StudioZea engine: ${m.payload.threads} ${m.payload.threads > 1 ? 'cores' : 'core'}`)
       if (m.payload.channel) {
         // the engine waits for a core that stopped for ever: start a new one
-        cores = new BroadcastChannel(m.payload.channel)
-        cores.onmessage = (ev) => crashed(`a core stopped: ${ev.data}`)
+        const ch = new BroadcastChannel(m.payload.channel)
+        ch.onmessage = (ev) => {
+          if (ch === cores) crashed(`a core stopped: ${ev.data}`)
+        }
+        cores = ch
       }
       return
     }
@@ -109,30 +119,51 @@ function start() {
     if (m.ok) p.resolve(m.value)
     else p.reject(m.value)
   }
-  worker.onerror = (e) => {
+  w.onerror = (e) => {
     e.preventDefault()
-    crashed(e.message)
+    if (w === worker) crashed(e.message)
   }
-  worker.postMessage({ id: ++seq, cmd: 'set_lang', args: { lang } })
+  w.postMessage({ id: ++seq, cmd: 'set_lang', args: { lang } })
 }
 
 /** the engine stopped (most often: the browser's memory ran out). A new worker takes
- * over with the same image, so the next change of settings works again. */
+ * over with the same image, so the next change of settings works again. An engine that
+ * never started (this browser cannot run it) is not restarted on its own: the next
+ * command tries again. */
 function crashed(detail) {
   console.error('StudioZea engine stopped:', detail)
+  const started = alive
   worker.terminate()
+  worker = null
+  alive = false
   cores?.close()
   cores = null
-  const msg = T(
-    'Mesin berhenti: memori browser tidak cukup untuk ukuran ini. Kecilkan lebar atau DPI lalu coba lagi, atau pakai aplikasi desktop.',
-    'The engine stopped: not enough browser memory for this size. Lower the width or DPI and try again, or use the desktop app.',
-  )
+  const msg = started
+    ? T(
+        'Mesin berhenti: memori browser tidak cukup untuk ukuran ini. Kecilkan lebar atau DPI lalu coba lagi, atau pakai aplikasi desktop.',
+        'The engine stopped: not enough browser memory for this size. Lower the width or DPI and try again, or use the desktop app.',
+      )
+    : T(
+        'Mesin tidak bisa berjalan di browser ini. Pakai Chrome, Edge, Firefox, atau Safari versi baru, atau aplikasi desktop.',
+        'The engine cannot run in this browser. Use a recent Chrome, Edge, Firefox or Safari, or the desktop app.',
+      )
   for (const p of pending.values()) p.reject(msg)
   pending.clear()
-  start()
-  if (opened) {
-    const f = opened
-    f.arrayBuffer().then((bytes) => call('open_image', { bytes, name: f.name }, [bytes])).catch(() => {})
+  if (started) {
+    start()
+    // the image itself stopped the new engine as it opened again: not a third time
+    const f = reopening ? null : opened
+    if (!f) opened = null
+    reopening = !!f
+    reopen = f
+      ? f
+          .arrayBuffer()
+          .then((bytes) => call('open_image', { bytes, name: f.name }, [bytes]))
+          .then(
+            () => (reopening = false),
+            () => (reopening = false),
+          )
+      : Promise.resolve()
   }
   emit('render-error', { gen: lastGen, msg })
 }
@@ -151,6 +182,7 @@ const ENGINE = new Set(['overview', 'tile', 'sep_overview', 'sep_tile', 'pattern
 
 /** the desktop app's `invoke` (Tauri commands), answered in the browser */
 export async function invoke(cmd, args = {}) {
+  await reopen // after a restart: the image is open again before the next command
   if (ENGINE.has(cmd)) return call(cmd, args)
   switch (cmd) {
     case 'set_lang':
