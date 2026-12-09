@@ -55,6 +55,56 @@ function download(data, name) {
   setTimeout(() => URL.revokeObjectURL(url), 60000)
 }
 
+// In a claude.ai artifact the page cannot start a download itself: the viewer's
+// "downloads" capability offers the file and saves it once the viewer agrees. Anywhere
+// else (no window.claude) a normal download.
+const inViewer = typeof window.claude?.use === 'function'
+const viewerSaves = inViewer ? window.claude.use('downloads').catch(() => null) : null
+let saving = Promise.resolve() // one file at a time (one save prompt at a time)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const notSaved = () => T('File tidak disimpan.', 'The file was not saved.')
+const cannotSave = () =>
+  T('File tidak bisa disimpan di tampilan ini. Buka halaman ini di browser atau di komputer.', 'Files cannot be saved in this view. Open this page in a browser or on a computer.')
+
+/** offer `data` (ArrayBuffer) as the file `name`: true once it is saved, false when the
+ *  viewer said no */
+function offer(data, name) {
+  const run = async () => {
+    if (!inViewer) {
+      download(data, name)
+      await sleep(400) // a second file a moment later: some browsers ask once to allow it
+      return true
+    }
+    // in the viewer a download the page starts goes nowhere: never report one as saved
+    const dl = await viewerSaves
+    if (!dl) throw cannotSave()
+    for (let tries = 0; ; tries++) {
+      try {
+        await dl.save({ filename: name, data: new Blob([data]) })
+        return true
+      } catch (e) {
+        const code = e?.code
+        if (code === 'declined') return false
+        if (code === 'rate_limited' && tries < 2) {
+          await sleep(1500)
+          continue
+        }
+        if (code === 'rejected_extension' || code === 'extension_not_enabled') {
+          const ext = name.split('.').pop()
+          throw T(`File .${ext} tidak bisa disimpan di tampilan ini.`, `A .${ext} file cannot be saved in this view.`)
+        }
+        if (['rate_limited', 'too_large', 'bad_request', 'transform_error'].includes(code)) {
+          throw T(`File tidak bisa disimpan (${code}).`, `The file could not be saved (${code}).`)
+        }
+        throw cannotSave() // host_unavailable, unavailable and any other code: no saving in this view
+      }
+    }
+  }
+  const p = saving.then(run, run)
+  saving = p.catch(() => {})
+  return p
+}
+
 // ---------------------------------------------------------------- settings
 const CONFIG = 'studiozea-web-config'
 
@@ -209,20 +259,22 @@ export async function invoke(cmd, args = {}) {
     case 'export_png': {
       const name = nameOf(args.path)
       const r = await call('export_png', { marginMm: Number(args.marginMm) || 0 })
-      download(r.png, name)
+      if (!(await offer(r.png, name))) throw notSaved()
       return { path: name, bytes: r.png.byteLength, w: r.w, h: r.h, checks: r.checks }
     }
     case 'sep_export': {
       const base = nameOf(args.path).replace(/\.(png|zip|pdf|psd)$/i, '')
       const out = await call('sep_export', { base, names: args.names || [], marginMm: Number(args.marginMm) || 0, out: args.out || {} })
-      // a second file (PSD + info PDF) a moment later: some browsers ask once to allow it
-      out.forEach((f, i) => setTimeout(() => download(f.data, f.name), i * 400))
-      return out.map((f) => f.name)
+      // one file after the other (PSD + info PDF)
+      const saved = []
+      for (const f of out) if (await offer(f.data, f.name)) saved.push(f.name)
+      if (!saved.length) throw notSaved()
+      return saved
     }
     case 'test_sheet': {
       const name = nameOf(args.path)
       const r = await call('test_sheet', { kaos: args.kaos, dpi: Number(args.dpi) })
-      download(r.png, name)
+      if (!(await offer(r.png, name))) throw notSaved()
       return { path: name, bytes: r.png.byteLength }
     }
   }
