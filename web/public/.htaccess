@@ -1,0 +1,32 @@
+# StudioZea Web on Apache or LiteSpeed hosting (cPanel and the like). Upload this
+# folder's files to a subdomain or to a folder such as public_html/studiozea: these rules
+# apply to this folder only. Every block is optional: a host without the module skips it.
+
+# Every core of the CPU: the page must be "cross-origin isolated" (over HTTPS). Without
+# these two headers the app still works, on one core.
+<IfModule mod_headers.c>
+  Header set Cross-Origin-Opener-Policy "same-origin"
+  Header set Cross-Origin-Embedder-Policy "require-corp"
+</IfModule>
+
+# the engine's file type: the browser compiles it while it downloads
+AddType application/wasm .wasm
+
+# compressed downloads (the engine file: 8 MB, 5.4 MB compressed; a visitor downloads
+# one of the two engine files, once per version)
+<IfModule mod_filter.c>
+  <IfModule mod_deflate.c>
+    AddOutputFilterByType DEFLATE text/html text/css text/javascript application/javascript application/wasm image/svg+xml
+  </IfModule>
+</IfModule>
+
+# the files in assets/ get new names in every version, so browsers keep them; index.html
+# is always checked, so a new version shows at once
+<IfModule mod_headers.c>
+  <FilesMatch "\.(js|css|wasm|svg)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+  <FilesMatch "\.html$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+</IfModule>

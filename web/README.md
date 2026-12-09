@@ -71,24 +71,48 @@ Keduanya sudah mengirim header isolasi di atas.
 
 ## Hosting
 
-Unggah isi `web/dist` ke hosting file statis yang bisa menambah header, misalnya:
+`web/dist` berisi file statis saja (±17 MB), tanpa server khusus atau database. Semua
+path relatif, jadi bisa ditaruh di akar domain, subdomain, atau folder mana pun
+(`namadomain.com/studiozea/`). Pengaturan header untuk hosting umum sudah ikut di
+dalamnya (dari `web/public`):
 
-- **Vercel** (`vercel.json`):
-  ```json
-  { "headers": [{ "source": "/(.*)", "headers": [
-    { "key": "Cross-Origin-Opener-Policy", "value": "same-origin" },
-    { "key": "Cross-Origin-Embedder-Policy", "value": "require-corp" } ] }] }
-  ```
-- **Netlify / Cloudflare Pages** (file `_headers` di folder yang diunggah):
-  ```
-  /*
-    Cross-Origin-Opener-Policy: same-origin
-    Cross-Origin-Embedder-Policy: require-corp
-  ```
+| Hosting | File | Isinya |
+| --- | --- | --- |
+| Apache / LiteSpeed (cPanel, hPanel, DirectAdmin) | `.htaccess` | dua header isolasi, tipe `application/wasm`, kompresi gzip, cache |
+| Netlify / Cloudflare Pages | `_headers` | dua header isolasi, cache |
+| Vercel | `vercel.json` | dua header isolasi, cache |
 
-File `.wasm` (±8 MB) harus dikirim dengan tipe `application/wasm`; kompresi gzip/brotli
-dari hosting membuatnya jauh lebih kecil saat diunduh. GitHub Pages tidak bisa menambah
-header, jadi di sana mesin hanya memakai satu inti.
+**Hosting biasa (cPanel dan sejenisnya):**
+
+1. Pastikan SSL/HTTPS aktif untuk domain atau subdomainnya (AutoSSL / Let's Encrypt).
+2. Buat folder baru, misalnya `public_html/studiozea`, atau subdomain baru. Jangan
+   ekstrak ke folder situs yang sudah ada: `index.html` dan `.htaccess` di sana akan
+   tertimpa.
+3. Upload ZIP isi `web/dist` ke folder itu lalu Extract. `.htaccess` adalah file
+   tersembunyi; di File Manager centang "Show Hidden Files" untuk melihatnya.
+4. Buka `https://namadomain.com/studiozea/`.
+
+Versi baru: hapus isi folder itu, upload dan extract ZIP baru. File di `assets/` punya
+nama baru di setiap versi, jadi browser langsung memakai versi baru.
+
+Tanpa HTTPS (atau di hosting yang tidak bisa menambah header, seperti GitHub Pages)
+aplikasi tetap jalan, tetapi mesin hanya memakai satu inti.
+
+**VPS dengan nginx:** di `location` folder itu tambahkan
+`add_header Cross-Origin-Opener-Policy same-origin always;` dan
+`add_header Cross-Origin-Embedder-Policy require-corp always;`, pastikan `mime.types`
+memetakan `wasm` ke `application/wasm`, dan aktifkan `gzip_types` untuk
+`application/wasm`.
+
+Ukuran unduhan: satu dari dua file mesin per pengunjung (8 MB, 5,4 MB terkompresi
+gzip), sekali per versi. Diuji di Apache 2.4 dalam subfolder (Chromium, 4 inti, desain
+foto 2400×3214 px):
+
+| Langkah | HTTPS / localhost (4 inti) | tanpa HTTPS (1 inti) |
+| --- | --- | --- |
+| DTF 30 cm @ 300 DPI (buka + render) | 3,4 s | 6,4 s |
+| Sablon A4, 7 film, nada Presisi | 35,7 s | 95,0 s |
+| Export PNG / ZIP / PDF / PSD | < 1 s | ≤ 1,5 s |
 
 ## Isi folder
 
@@ -99,4 +123,6 @@ header, jadi di sana mesin hanya memakai satu inti.
   wasm-bindgen-rayon, ditambah laporan bila satu inti berhenti)
 - `src/bridge.js`: pengganti perintah Tauri (`invoke`, event, file, unduhan)
 - `src/shims/`: pengganti modul `@tauri-apps/*` (alias di `app/vite.web.config.js`)
+- `public/`: pengaturan hosting yang disalin ke `dist` (`.htaccess`, `_headers`,
+  `vercel.json`)
 - `app/src/platform.js`: penanda `WEB` untuk bagian UI yang berbeda di versi web

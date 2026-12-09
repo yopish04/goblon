@@ -24,6 +24,12 @@ const { version } = JSON.parse(readFileSync(new URL('./package.json', import.met
 export default defineConfig({
   // src/platform.js: WEB = true
   mode: 'web',
+  // relative paths: the build works at a site's root and in any folder of it
+  // (public_html/studiozea/ on shared hosting)
+  base: './',
+  // copied next to index.html: the host settings for those headers (.htaccess for
+  // Apache / LiteSpeed, _headers for Netlify / Cloudflare Pages, vercel.json), web/README.md
+  publicDir: fileURLToPath(new URL('../web/public', import.meta.url)),
   plugins: [
     react(),
     rayonHelper(),
