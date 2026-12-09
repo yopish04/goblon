@@ -15,15 +15,19 @@
 //!
 //! Detection runs once per image (the app caches it); everything is deterministic.
 
+#[cfg(feature = "text-ai")]
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
 use rayon::prelude::*;
+#[cfg(feature = "text-ai")]
 use tract_linalg::multithread::{multithread_tract_scope, Executor};
+#[cfg(feature = "text-ai")]
 use tract_onnx::prelude::*;
 
 use crate::io::Rgba8;
 
+#[cfg(feature = "text-ai")]
 static MODEL: &[u8] = include_bytes!("../models/ppocrv4-det.onnx");
 /// detector input sides: small lettering at 1280 px, big lettering (logos that fill the
 /// design, which the detector breaks up at 1280) at 640 px
@@ -33,8 +37,10 @@ const THRESH: f32 = 0.3;
 const BOX_THRESH: f32 = 0.6;
 const UNCLIP: f32 = 1.8;
 
+#[cfg(feature = "text-ai")]
 type Loaded = OnceLock<std::result::Result<Arc<TypedRunnableModel>, String>>;
 
+#[cfg(feature = "text-ai")]
 fn model(side: usize) -> Result<Arc<TypedRunnableModel>> {
     static FINE: Loaded = OnceLock::new();
     static COARSE_M: Loaded = OnceLock::new();
@@ -133,12 +139,25 @@ fn probability(img: &Rgba8, side: usize, grow: f64) -> Result<(Vec<f32>, usize, 
             }
         }
     });
+    Ok((network(planes, side, dw, dh)?, dw, dh))
+}
+
+/// the detector network: `planes` (B, G, R at `side` x `side`) to the text probability
+/// of the `dw` x `dh` image part
+#[cfg(feature = "text-ai")]
+fn network(planes: Vec<f32>, side: usize, dw: usize, dh: usize) -> Result<Vec<f32>> {
     let x = tract_ndarray::Array4::from_shape_vec((1, 3, side, side), planes).map_err(|e| anyhow!("{e}"))?;
     let m = model(side)?;
     // the network on all cores (work split by output blocks: the same sums, the same result)
     let out = multithread_tract_scope(Executor::RayonGlobal, || m.run(tvec!(Tensor::from(x).into()))).map_err(|e| anyhow!("deteksi teks gagal: {e:#}"))?;
     let prob = out[0].to_plain_array_view::<f32>().map_err(|e| anyhow!("{e:#}"))?;
-    Ok(((0..dh).flat_map(|y| (0..dw).map(move |x| (y, x))).map(|(y, x)| prob[[0, 0, y, x]]).collect(), dw, dh))
+    Ok((0..dh).flat_map(|y| (0..dw).map(move |x| (y, x))).map(|(y, x)| prob[[0, 0, y, x]]).collect())
+}
+
+/// built without the detector (the light browser version): text is marked by hand
+#[cfg(not(feature = "text-ai"))]
+fn network(_planes: Vec<f32>, _side: usize, _dw: usize, _dh: usize) -> Result<Vec<f32>> {
+    Err(anyhow!("deteksi teks otomatis tidak ada di versi ini; tandai teks dengan tangan"))
 }
 
 /// a coarse word replaces the fine words it overlaps when it is clearly taller than them

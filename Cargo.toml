@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "app/src-tauri"]
+members = ["engine", "app/src-tauri", "web/wasm"]
 
 [profile.release]
 opt-level = 3

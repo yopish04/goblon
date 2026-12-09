@@ -77,6 +77,22 @@ pub fn load_rgba8(path: &Path) -> Result<Rgba8> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let img = open_image(&bytes)?;
     drop(bytes);
+    rgba8_of(img)
+}
+
+/// width and height of an encoded image, from its header (nothing decoded)
+pub fn image_size(bytes: &[u8]) -> Result<(usize, usize)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().context("cannot read image")?;
+    let (w, h) = reader.into_dimensions().context("cannot read the image size")?;
+    Ok((w as usize, h as usize))
+}
+
+/// `load_rgba8` of a file already in memory (the browser version)
+pub fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8> {
+    rgba8_of(open_image(bytes)?)
+}
+
+fn rgba8_of(img: image::DynamicImage) -> Result<Rgba8> {
     let has_alpha = img.color().has_alpha();
     let (w, h) = (img.width() as usize, img.height() as usize);
     let px = img.into_rgba8().into_raw();
@@ -207,7 +223,25 @@ pub fn save_png_packed_margin(p: &crate::band::Packed, checks: &Checks, dpi: f64
         bail!("refusing to write {}: {:?}", path.display(), checks);
     }
     let (w, h) = (p.w + 2 * pad, p.h + 2 * pad);
-    write_png_rows(w, h, dpi, path, |y0, y1| {
+    write_png_rows(w, h, dpi, path, margin_rows(p, pad))
+}
+
+/// `save_png_packed_margin` into memory (the browser version)
+pub fn png_packed_margin(p: &crate::band::Packed, checks: &Checks, dpi: f64, pad: usize) -> Result<Vec<u8>> {
+    if checks.semi > 0 || checks.impure > 0 || checks.hidden > 0 {
+        bail!("refusing to write the print: {:?}", checks);
+    }
+    let (w, h) = (p.w + 2 * pad, p.h + 2 * pad);
+    png_rows_vec(w, h, dpi, margin_rows(p, pad))
+}
+
+/// rows y0..y1 of the packed print with `pad` transparent pixels on every side
+fn margin_rows(p: &crate::band::Packed, pad: usize) -> impl FnMut(usize, usize) -> Result<Vec<u8>> + '_ {
+    let w = p.w + 2 * pad;
+    move |y0, y1| {
+        if pad == 0 {
+            return Ok(p.rows(y0, y1));
+        }
         let mut out = vec![0u8; (y1 - y0) * w * 4];
         let (a, b) = (y0.max(pad), y1.min(pad + p.h));
         if a < b {
@@ -219,7 +253,7 @@ pub fn save_png_packed_margin(p: &crate::band::Packed, checks: &Checks, dpi: f64
             }
         }
         Ok(out)
-    })
+    }
 }
 
 /// RGBA8 PNG with pHYs, rows produced in chunks by `rows(y0, y1)` (an error stops the
@@ -270,6 +304,25 @@ pub fn write_png_gray_rows(
     r
 }
 
+/// `write_png_rows` into memory (the browser version)
+pub fn png_rows_vec(w: usize, h: usize, dpi: f64, rows: impl FnMut(usize, usize) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    png_vec(w, h, dpi, png::ColorType::Rgba, rows)
+}
+
+/// `write_png_gray_rows` into memory (the browser version)
+pub fn png_gray_rows_vec(w: usize, h: usize, dpi: f64, rows: impl FnMut(usize, usize) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    png_vec(w, h, dpi, png::ColorType::Grayscale, rows)
+}
+
+fn png_vec(w: usize, h: usize, dpi: f64, color: png::ColorType, rows: impl FnMut(usize, usize) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    if w == 0 || h == 0 || w > u32::MAX as usize || h > u32::MAX as usize {
+        bail!("cannot write a {w} x {h} PNG");
+    }
+    let mut out = Vec::new();
+    png_pieces_to(&mut out, w, h, dpi, color, rows, PNG_CHUNK, PNG_PIECE)?;
+    Ok(out)
+}
+
 /// rows asked from the caller at once (bytes, about)
 const PNG_CHUNK: usize = 16 << 20;
 /// filtered rows compressed as one piece (bytes, about): pieces run in parallel
@@ -298,12 +351,27 @@ fn write_png_pieces(
     dpi: f64,
     color: png::ColorType,
     path: &Path,
-    mut rows: impl FnMut(usize, usize) -> Result<Vec<u8>>,
+    rows: impl FnMut(usize, usize) -> Result<Vec<u8>>,
     chunk_bytes: usize,
     piece_bytes: usize,
 ) -> Result<()> {
     let file = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
-    let mut enc = png::Encoder::new(BufWriter::new(file), w as u32, h as u32);
+    png_pieces_to(BufWriter::new(file), w, h, dpi, color, rows, chunk_bytes, piece_bytes)
+}
+
+/// `write_png_pieces` to any writer
+#[allow(clippy::too_many_arguments)]
+fn png_pieces_to<W: std::io::Write>(
+    out: W,
+    w: usize,
+    h: usize,
+    dpi: f64,
+    color: png::ColorType,
+    mut rows: impl FnMut(usize, usize) -> Result<Vec<u8>>,
+    chunk_bytes: usize,
+    piece_bytes: usize,
+) -> Result<()> {
+    let mut enc = png::Encoder::new(out, w as u32, h as u32);
     enc.set_color(color);
     enc.set_depth(png::BitDepth::Eight);
     let ppm = (dpi / 0.0254 + 0.5) as u32;

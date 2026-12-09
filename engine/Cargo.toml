@@ -30,14 +30,17 @@ gemm = { version = "0.19", default-features = false, features = ["std", "x86-v4"
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "wgsl", "dx12", "vulkan", "metal"] }
 pollster = { version = "1", optional = true }
 # "Lindungi teks": text detector (ONNX) in pure Rust
-tract-onnx = "0.23"
+tract-onnx = { version = "0.23", optional = true }
 # the text detector's matrix products on all cores (same results as one core)
-tract-linalg = { version = "0.23", features = ["multithread-mm"] }
+tract-linalg = { version = "0.23", features = ["multithread-mm"], optional = true }
 flate2 = "1"
 
 [features]
-default = ["gpu"]
+default = ["gpu", "text-ai"]
 gpu = ["dep:wgpu", "dep:pollster"]
+# "Lindungi teks" finds lettering by itself (the PP-OCRv4 detector); without it text is
+# marked by hand only (the light browser version)
+text-ai = ["dep:tract-onnx", "dep:tract-linalg"]
 
 [dev-dependencies]
 sha2 = "0.10"

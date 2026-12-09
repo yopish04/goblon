@@ -37,6 +37,7 @@
 //! sit between the others instead of on them).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -431,6 +432,18 @@ fn oklab_inv(c: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// `f32::total_cmp`'s order as an integer (and back)
+#[inline]
+fn order_key(v: f32) -> i32 {
+    let b = v.to_bits() as i32;
+    b ^ (((b >> 31) as u32) >> 1) as i32
+}
+
+#[inline]
+fn from_order_key(k: i32) -> f32 {
+    f32::from_bits((k ^ (((k >> 31) as u32) >> 1) as i32) as u32)
+}
+
 #[inline]
 fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
@@ -509,6 +522,10 @@ struct Model {
     cmax: f32,
     /// grayscale: only the lightness is matched
     gray: bool,
+    /// the printed colour (linear) of every layer on or off, as `mix_dot` reads it (bit
+    /// 0 the base, bit 1 + k ink k): built on first use, it depends only on the shirt,
+    /// the base and the inks
+    dots: OnceLock<Vec<[f32; 3]>>,
 }
 
 impl Model {
@@ -528,7 +545,13 @@ impl Model {
             cmin: 0.0,
             cmax: 1.0,
             gray: false,
+            dots: OnceLock::new(),
         }
+    }
+
+    /// `print` with every layer on or off, for each of the combinations (see `dots`)
+    fn dots(&self) -> &[[f32; 3]] {
+        self.dots.get_or_init(|| (0..1usize << (1 + self.inks.len())).map(|p| self.print(|k| ((p >> k.map_or(0, |k| 1 + k)) & 1) as f32)).collect())
     }
 
     /// what the solver aims at for a design colour (sRGB 0..1): its OKLab, boosted
@@ -589,54 +612,91 @@ impl Model {
     /// `mix` (dots falling independently) would be wrong as soon as inks are mixed.
     /// An inverted film (interlock) prints where the threshold is above 1 - coverage.
     fn mix_dot(&self, u: f32, c: &[f32]) -> [f32; 3] {
-        self.mix_dot_with(u, None, c, None)
+        let mut acc = [0f32; 3];
+        let dots = self.dots();
+        self.dot_parts(self.base.is_some().then(|| self.eff(u)), c, None, |w, on| {
+            let col = dots[on];
+            for ch in 0..3 {
+                acc[ch] += w * col[ch];
+            }
+        });
+        acc
     }
 
-    /// `mix_dot` where the base can be fixed on / off (`fixed`, not on the screen) and
-    /// one ink (`skip`, the highlight white on its own screen) left out
-    fn mix_dot_with(&self, u: f32, fixed: Option<bool>, c: &[f32], skip: Option<usize>) -> [f32; 3] {
-        let mut bp = [0f32; MAX_INKS + 3];
-        let mut nb = 0;
-        let u = self.eff(u);
-        let mut ce = [0f32; MAX_INKS];
-        for (o, &v) in ce.iter_mut().zip(c) {
-            *o = self.eff(v);
-        }
-        let c = &ce[..c.len()];
-        if self.base.is_some() && fixed.is_none() {
-            bp[nb] = u;
-            nb += 1;
-        }
-        for (k, &v) in c.iter().enumerate() {
-            if Some(k) == skip {
-                continue;
+    /// `mix_dot` with the base not on the screen but fixed off ([0]) and on ([1]), one
+    /// ink (`skip`, the highlight white on its own screen) left out: both in one pass
+    fn mix_dot_pair(&self, c: &[f32], skip: Option<usize>) -> [[f32; 3]; 2] {
+        let mut acc = [[0f32; 3]; 2];
+        let dots = self.dots();
+        self.dot_parts(None, c, skip, |w, on| {
+            for (b, acc) in acc.iter_mut().enumerate() {
+                let col = dots[on | b];
+                for ch in 0..3 {
+                    acc[ch] += w * col[ch];
+                }
             }
-            bp[nb] = if self.inv[k] { 1.0 - v } else { v };
+        });
+        acc
+    }
+
+    /// the screen's thresholds 0..1 in parts where the same layers print: `part(width,
+    /// layers on)` in rising order (layers as `dots` numbers them; bit 0 the base, on
+    /// the screen at coverage `u` if given, else left for the caller)
+    #[inline]
+    fn dot_parts(&self, u: Option<f32>, c: &[f32], skip: Option<usize>, mut part: impl FnMut(f32, usize)) {
+        let n = c.len();
+        assert!(n <= MAX_INKS);
+        // each film's threshold (an inverted film prints where the screen is above
+        // 1 - coverage), sorted in `f32::total_cmp` order as integers
+        let mut thr = [0f32; MAX_INKS];
+        let mut inv = 0usize;
+        let mut keys = [0i32; MAX_INKS + 2];
+        let mut nb = 0;
+        if let Some(u) = u {
+            keys[nb] = order_key(u);
             nb += 1;
         }
-        bp[nb] = 1.0;
+        for k in 0..n {
+            let v = self.eff(c[k]);
+            thr[k] = if self.inv[k] {
+                inv |= 1 << k;
+                1.0 - v
+            } else {
+                v
+            };
+            if Some(k) != skip {
+                keys[nb] = order_key(thr[k]);
+                nb += 1;
+            }
+        }
+        keys[nb] = order_key(1.0);
         nb += 1;
-        bp[..nb].sort_by(|a, b| a.total_cmp(b));
-        let mut acc = [0f32; 3];
+        for i in 1..nb {
+            let x = keys[i];
+            let mut j = i;
+            while j > 0 && keys[j - 1] > x {
+                keys[j] = keys[j - 1];
+                j -= 1;
+            }
+            keys[j] = x;
+        }
+        let keep = !skip.map_or(0, |k| 2usize << k);
         let mut a = 0f32;
-        for &b in &bp[..nb] {
+        for &key in &keys[..nb] {
+            let b = from_order_key(key);
             if b <= a {
                 continue;
             }
             // thresholds in (a, b]: the same layers print over the whole interval
             let t = 0.5 * (a + b);
-            let col = self.print(|k| match k {
-                None => fixed.map_or((u > t) as u8 as f32, |on| on as u8 as f32),
-                Some(k) if Some(k) == skip => 0.0,
-                Some(k) if self.inv[k] => (1.0 - c[k] < t) as u8 as f32,
-                Some(k) => (c[k] > t) as u8 as f32,
-            });
-            for ch in 0..3 {
-                acc[ch] += (b - a) * col[ch];
+            let mut on = u.is_some_and(|u| u > t) as usize;
+            for (k, &v) in thr[..n].iter().enumerate() {
+                let up = if inv >> k & 1 == 1 { v < t } else { v > t };
+                on |= (up as usize) << (1 + k);
             }
+            part(b - a, on & keep);
             a = b;
         }
-        acc
     }
 
     /// coverage as it prints: below the smallest printable dot nothing, past the
@@ -665,8 +725,8 @@ impl Model {
             // the colour stack (exact average over base on / off); the highlight is
             // the last layer and a layer is linear in what is below, so it applies to
             // the average
-            let stack = |on: bool| self.mix_dot_with(u, Some(on), c, self.hl);
-            let (a, b) = if self.base.is_some() { (stack(true), stack(false)) } else { (stack(false), stack(false)) };
+            let [off, on] = self.mix_dot_pair(c, self.hl);
+            let (a, b) = if self.base.is_some() { (on, off) } else { (off, off) };
             let uu = if self.base.is_some() { self.eff(u) } else { 0.0 };
             let mut col = [0f32; 3];
             for ch in 0..3 {
@@ -697,14 +757,15 @@ impl Model {
         bp.sort_by(|a, b| a.total_cmp(b));
         let mut acc = [0f32; 3];
         let mut a = 0f32;
+        let stacks = self.dot_on_dot.then(|| self.mix_dot_pair(c, self.hl));
         for b in bp {
             if b <= a {
                 continue;
             }
             let t = 0.5 * (a + b);
             let (base_on, hl_on) = (uu > t, hh > t);
-            let mut col = if self.dot_on_dot {
-                self.mix_dot_with(u, Some(base_on), c, self.hl)
+            let mut col = if let Some(st) = &stacks {
+                st[base_on as usize]
             } else {
                 self.print(|k| match k {
                     None => base_on as u8 as f32,

@@ -257,21 +257,39 @@ impl<'a> Sheet<'a> {
     pub fn save_png(&self, dpi: f64, path: &Path) -> Result<()> {
         crate::io::write_png_gray_rows(self.w, self.h, dpi, path, |y0, y1| Ok(self.rows(y0, y1)))
     }
+
+    /// `save_png` into memory (the browser version)
+    pub fn png_bytes(&self, dpi: f64) -> Result<Vec<u8>> {
+        crate::io::png_gray_rows_vec(self.w, self.h, dpi, |y0, y1| Ok(self.rows(y0, y1)))
+    }
 }
 
 // ---------------------------------------------------------------- write via a .part file
 
-/// write `path` through `path.part`, renamed when complete (no half-written file)
-fn write_atomic(path: &Path, f: impl FnOnce(&mut Counter<BufWriter<File>>) -> Result<()>) -> Result<()> {
+/// where a file goes: to disk, or to memory (the browser version)
+pub enum Dest<'a> {
+    File(&'a Path),
+    Memory(&'a mut Vec<u8>),
+}
+
+/// write to `dest`; a file goes through `path.part`, renamed when complete (no
+/// half-written file)
+fn write_atomic(dest: Dest, f: impl FnOnce(&mut Counter<&mut dyn Write>) -> Result<()>) -> Result<()> {
+    let path = match dest {
+        Dest::Memory(v) => return f(&mut Counter { inner: v as &mut dyn Write, n: 0 }),
+        Dest::File(path) => path,
+    };
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
     let r = (|| {
         let file = File::create(&part).with_context(|| format!("cannot create {}", path.display()))?;
-        let mut w = Counter { inner: BufWriter::with_capacity(1 << 20, file), n: 0 };
+        let mut buf = BufWriter::with_capacity(1 << 20, file);
+        let mut w = Counter { inner: &mut buf as &mut dyn Write, n: 0 };
         f(&mut w)?;
         w.inner.flush()?;
         drop(w);
+        drop(buf);
         std::fs::rename(&part, path).with_context(|| format!("cannot write {}", path.display()))
     })();
     if r.is_err() {
@@ -633,9 +651,21 @@ impl<W: Write> Pdf<'_, W> {
 /// one PDF: the info page(s), then each sheet on its own page at its real size (1-bit,
 /// black = ink). Without sheets it is the info page alone
 pub fn write_pdf(path: &Path, info: &InfoSheet, preview: Option<Preview>, sheets: &[Sheet], dpi: f64) -> Result<()> {
+    pdf_to(Dest::File(path), info, preview, sheets, dpi)
+}
+
+/// `write_pdf` into memory (the browser version)
+pub fn pdf_bytes(info: &InfoSheet, preview: Option<Preview>, sheets: &[Sheet], dpi: f64) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    pdf_to(Dest::Memory(&mut v), info, preview, sheets, dpi)?;
+    Ok(v)
+}
+
+/// `write_pdf` to `dest`
+pub fn pdf_to(dest: Dest, info: &InfoSheet, preview: Option<Preview>, sheets: &[Sheet], dpi: f64) -> Result<()> {
     let pv = preview.map(|p| preview_rgb(&p, 1400));
     let pages_ops = info_pages(info, pv.as_ref().map(|p| (p.1, p.2)));
-    write_atomic(path, |w| {
+    write_atomic(dest, |w| {
         w.write_all(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
         let mut pdf = Pdf { w, offsets: Vec::new() };
         let (catalog, pages, f1, f2) = (pdf.alloc(), pdf.alloc(), pdf.alloc(), pdf.alloc());
@@ -771,6 +801,18 @@ pub fn unpackbits(src: &[u8]) -> Vec<u8> {
 /// spot channel (in print order, black = ink, as Photoshop shows a spot channel), with
 /// its name, ink colour and the resolution. All sheets the same size, at most 30000 px
 pub fn write_psd(path: &Path, sheets: &[Sheet], spots: &[SpotChannel], bg: [u8; 3], dpi: f64) -> Result<()> {
+    psd_to(Dest::File(path), sheets, spots, bg, dpi)
+}
+
+/// `write_psd` into memory (the browser version)
+pub fn psd_bytes(sheets: &[Sheet], spots: &[SpotChannel], bg: [u8; 3], dpi: f64) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    psd_to(Dest::Memory(&mut v), sheets, spots, bg, dpi)?;
+    Ok(v)
+}
+
+/// `write_psd` to `dest`
+pub fn psd_to(dest: Dest, sheets: &[Sheet], spots: &[SpotChannel], bg: [u8; 3], dpi: f64) -> Result<()> {
     let Some(first) = sheets.first() else { bail!("no films") };
     let (w, h) = (first.w, first.h);
     if sheets.iter().any(|s| s.w != w || s.h != h) || spots.len() != sheets.len() {
@@ -809,7 +851,7 @@ pub fn write_psd(path: &Path, sheets: &[Sheet], spots: &[SpotChannel], bg: [u8; 
                 .collect()
         })
         .collect();
-    write_atomic(path, |f| {
+    write_atomic(dest, |f| {
         let u16b = |v: usize| (v as u16).to_be_bytes();
         let u32b = |v: usize| (v as u32).to_be_bytes();
         f.write_all(b"8BPS")?;

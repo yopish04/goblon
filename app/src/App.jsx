@@ -17,6 +17,7 @@ import { L, LANGS, getLang, setLang } from './i18n.js'
 import { ArtDtf, ArtSablon } from './art.jsx'
 import { RecentList, okRecent, MAX_RECENT } from './recent.jsx'
 import Shortcuts from './shortcuts.jsx'
+import { WEB } from './platform.js'
 
 const PROJ_FILTERS = () => [{ name: L('Proyek StudioZea', 'StudioZea project'), extensions: ['szproj'] }]
 const IMG_FILTERS = () => [{ name: L('Gambar', 'Images'), extensions: ['png', 'jpg', 'jpeg', 'webp', 'tif', 'tiff', 'bmp'] }]
@@ -200,7 +201,7 @@ export default function App() {
   const [aiDev, setAiDev] = useState(null) // {state: belum | gpu | cpu, name, reason}
   const refreshAiDev = () => invoke('ai_device').then(setAiDev).catch(() => {})
   useEffect(() => {
-    refreshAiDev()
+    if (!WEB) refreshAiDev()
   }, [])
   useEffect(() => {
     let u = null
@@ -343,6 +344,8 @@ export default function App() {
   // ---------------------------------------------------------------- recently opened
   const recentCur = useRef(null) // the entry of the file open now: its print type follows a switch
   const addRecent = (e) => {
+    // the browser cannot open a file again by its path (after a reload it is gone)
+    if (WEB) return
     recentCur.current = e.path
     setRecent((r) => [{ ...e, t: Date.now() }, ...r.filter((x) => x.path !== e.path)].slice(0, MAX_RECENT))
   }
@@ -554,7 +557,7 @@ export default function App() {
   }
 
   const pick = async () => {
-    const p = await open({ multiple: true, filters: IMG_FILTERS() })
+    const p = await open({ multiple: !WEB, filters: IMG_FILTERS() })
     const ps = Array.isArray(p) ? p : p ? [p] : []
     if (ps.length > 1) toBatchRef.current(ps)
     else if (ps.length) openPath(ps[0])
@@ -583,8 +586,10 @@ export default function App() {
             const ims = ev.payload.paths.filter((x) => /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(x))
             if (ims.length > 1) return toBatchRef.current(ims)
             const p = ev.payload.paths[0]
-            if (/\.szproj$/i.test(p)) openProject(p)
-            else openPath(p)
+            if (/\.szproj$/i.test(p)) {
+              if (WEB) flash(L('File proyek hanya bisa dibuka di aplikasi desktop.', 'Project files open in the desktop app only.'))
+              else openProject(p)
+            } else openPath(p)
           }
         })
         .then((f) => (un = f))
@@ -792,6 +797,7 @@ export default function App() {
   const savedText = (files) => {
     const dir = files[0].replace(/[\\/][^\\/]*$/, '')
     const n = res?.films?.length || 0
+    if (WEB) return L(`Diunduh: ${files.join(', ')} (${n} film).`, `Downloaded: ${files.join(', ')} (${n} films).`)
     if (s.sepFormat === 'zip') return L(`Tersimpan 1 file ZIP (${n} film + simulasi + lembar info): ${files[0]}`, `Saved 1 ZIP file (${n} films + simulation + info sheet): ${files[0]}`)
     if (s.sepFormat === 'pdf') return L(`Tersimpan 1 PDF (lembar info + ${n} halaman film ukuran asli): ${files[0]}`, `Saved 1 PDF (info sheet + ${n} film pages at real size): ${files[0]}`)
     if (s.sepFormat === 'psd') return L(`Tersimpan PSD (${n} spot channel) + lembar info PDF di ${dir}`, `Saved the PSD (${n} spot channels) + info sheet PDF in ${dir}`)
@@ -800,7 +806,7 @@ export default function App() {
   const exportFilms = async () => {
     if (!canExport || !res?.sablon) return
     const base = (img?.name || 'desain').replace(/\.[^.]+$/, '')
-    const [fname, ext] = FORMAT_EXT[s.sepFormat] || FORMAT_EXT.zip
+    const [fname, ext] = FORMAT_EXT[WEB && s.sepFormat === 'png' ? 'zip' : s.sepFormat] || FORMAT_EXT.zip
     const p = await save({ defaultPath: `${base}_sablon_${res.films.length}film.${ext}`, filters: [{ name: fname, extensions: [ext] }] })
     if (!p) return
     try {
@@ -966,6 +972,10 @@ export default function App() {
       const act = key === 'o' ? (e.shiftKey ? 'pickProject' : 'pick') : key === 's' && !e.shiftKey ? 'saveProject' : key === 'e' && !e.shiftKey ? 'exportPng' : null
       if (!act) return
       e.preventDefault()
+      if (WEB && (act === 'saveProject' || act === 'pickProject')) {
+        flash(L('Versi web tidak memakai file proyek; pengaturan tersimpan otomatis di browser ini.', 'The web version has no project files; the settings are kept in this browser.'))
+        return
+      }
       if (e.repeat) return
       // a field being typed in commits on blur; run after that has re-rendered
       if (typing(document.activeElement)) document.activeElement.blur()
@@ -1002,6 +1012,12 @@ export default function App() {
   const toBatch = (paths) => {
     const ims = paths.filter((x) => /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(x))
     if (!ims.length) return
+    if (WEB) {
+      // no batch export in the browser: the first image opens
+      openPath(ims[0])
+      flash(L('Versi web membuka satu gambar sekaligus; export banyak ada di aplikasi desktop.', 'The web version opens one image at a time; batch export is in the desktop app.'))
+      return
+    }
     setBatch((b) => (b.running ? b : { ...b, files: [...new Set([...b.files, ...ims])].sort((x, y) => x.localeCompare(y)), dir: b.dir || dirOf(ims[0]), log: [], done: null }))
     setHome(false)
     if (tabRef.current !== 'batch') {
@@ -1139,10 +1155,12 @@ export default function App() {
       <button type="button" className="tb" onClick={pick} title={L('Buka gambar (Ctrl O)', 'Open image (Ctrl O)')}>
         <Icon name="image" /><span>{L('Buka gambar', 'Open')}</span>
       </button>
+      {!WEB && (
       <Menu icon="folder" label={L('Proyek', 'Project')} title={L('File proyek (.szproj): gambar + crop + semua pengaturan', 'Project file (.szproj): image + crop + all settings')}>
         <button type="button" data-close onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span><kbd>Ctrl Shift O</kbd></button>
         <button type="button" data-close disabled={!imgPath} onClick={saveProject}><Icon name="save" /><span>{L('Simpan proyek…', 'Save project…')}</span><kbd>Ctrl S</kbd></button>
       </Menu>
+      )}
       <Menu icon="star" label="Preset" title={L('Preset saya: pengaturan yang disimpan dengan nama (kaos, ukuran, halftone, tekstur)', 'My presets: saved settings (shirt, size, halftone, texture)')}>
         {presets.length ? presets.map((p) => (
           <div className="mi2" key={p.name}>
@@ -1169,6 +1187,7 @@ export default function App() {
       <button className="tb icon" type="button" title={L('Batalkan (Ctrl Z)', 'Undo (Ctrl Z)')} disabled={!histN[0] || cropping} onClick={undo}><Icon name="undo" /></button>
       <button className="tb icon" type="button" title={L('Ulangi (Ctrl Y)', 'Redo (Ctrl Y)')} disabled={!histN[1] || cropping} onClick={redo}><Icon name="redo" /></button>
       <span className="grow" />
+      {WEB ? <span className="webtag" title={L('Versi web ringan: DTF dan sablon langsung di browser, file tidak diunggah ke mana pun. Perbesar AI, deteksi teks otomatis, export banyak, gang sheet dan file proyek ada di aplikasi desktop.', 'Light web version: DTF and screen printing in the browser, files are not uploaded anywhere. AI upscale, automatic text detection, batch export, gang sheet and project files are in the desktop app.')}>Web</span> : (
       <nav className="tabs">
         {[['desain', 'brush', L('Desain', 'Design')], ['batch', 'files', L('Export banyak', 'Batch')], ...(sablon ? [] : [['gang', 'grid', 'Gang sheet']])].map(([v, ic, l]) => (
           <button key={v} type="button" className={tab === v && !home ? 'tab on' : 'tab'} onClick={() => { setTab(v); setHome(false) }}>
@@ -1176,6 +1195,7 @@ export default function App() {
           </button>
         ))}
       </nav>
+      )}
       </>)}
       <span className="grow" />
       <Menu icon="gear" title={L('Pengaturan: tema, bahasa, AI', 'Settings: theme, language, AI')} align="right">
@@ -1189,6 +1209,7 @@ export default function App() {
         <div className="menuseg">
           <Seg value={lang} onChange={chooseLang} options={LANGS.map(([v, l]) => [v, l])} />
         </div>
+        {!WEB && (<>
         <hr />
         <p className="menuhead" title={L('Halus: bersihkan noise dan kotak-kotak JPG. Seimbang: bawaan. Tekstur: pertahankan tekstur halus / aus (desain vintage).', 'Smooth: clean JPG noise and blocks. Balanced: default. Texture: keep fine / worn texture (vintage designs).')}>{L('Kehalusan AI', 'AI style')}</p>
         <div className="menuseg">
@@ -1208,16 +1229,17 @@ export default function App() {
             <> <button className="link" type="button" title={aiDev.reason} onClick={() => invoke('ai_device_retry').then(refreshAiDev)}>{L('coba lagi', 'retry')}</button></>
           )}
         </p>
+        </>)}
         <hr />
         <button type="button" data-close onClick={() => setKeysOpen(true)}><Icon name="keyboard" /><span>{L('Pintasan keyboard', 'Keyboard shortcuts')}</span><kbd>?</kbd></button>
       </Menu>
-      <button type="button" className={upd.st.phase === 'ada' ? 'tb icon upd' : 'tb icon'}
+      {!WEB && <button type="button" className={upd.st.phase === 'ada' ? 'tb icon upd' : 'tb icon'}
         title={`StudioZea v${upd.version}${upd.st.phase === 'ada' ? L(` · versi ${upd.st.version} tersedia, klik untuk update`, ` · version ${upd.st.version} available, click to update`) : L(' · cek update', ' · check for updates')}`}
         disabled={upd.st.phase === 'checking' || upd.st.phase === 'unduh' || upd.st.phase === 'pasang'}
         onClick={upd.st.phase === 'ada' ? upd.install : upd.check}>
         <Icon name="refresh" />
         {upd.st.phase === 'ada' && <span className="dot" />}
-      </button>
+      </button>}
     </header>
   )
 
@@ -1241,7 +1263,7 @@ export default function App() {
                 <span className="hc-art"><ArtDtf /></span>
                 <span className="hc-body">
                   <b>DTF</b>
-                  <span>{L('Film transfer: halftone, underbase putih otomatis, tekstur vintage, export PNG siap cetak, export banyak, gang sheet.', 'Film transfer: halftone, automatic white underbase, vintage textures, print-ready PNG, batch export, gang sheet.')}</span>
+                  <span>{WEB ? L('Film transfer: halftone, underbase putih otomatis, tekstur vintage, export PNG siap cetak.', 'Film transfer: halftone, automatic white underbase, vintage textures, print-ready PNG.') : L('Film transfer: halftone, underbase putih otomatis, tekstur vintage, export PNG siap cetak, export banyak, gang sheet.', 'Film transfer: halftone, automatic white underbase, vintage textures, print-ready PNG, batch export, gang sheet.')}</span>
                 </span>
               </button>
               <button type="button" className={s.printMode === 'sablon' ? 'homecard on' : 'homecard'} onClick={() => chooseMode('sablon')}>
@@ -1254,11 +1276,11 @@ export default function App() {
             </div>
             <div className="homeacts">
               <button className="btn" type="button" onClick={pick}><Icon name="image" /><span>{L('Buka gambar…', 'Open image…')}</span></button>
-              <button className="btn" type="button" onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span></button>
-              <span className="homenote">{L('atau seret gambar / proyek ke jendela ini', 'or drop an image / project on this window')}</span>
+              {!WEB && <button className="btn" type="button" onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span></button>}
+              <span className="homenote">{WEB ? L('atau seret gambar ke halaman ini. Gambar diproses di browser ini, tidak diunggah.', 'or drop an image on this page. It is processed in this browser, not uploaded.') : L('atau seret gambar / proyek ke jendela ini', 'or drop an image / project on this window')}</span>
             </div>
             {img && <p className="small homeopen">{L(`Gambar terbuka: ${img.name}. Pilih jenis cetak untuk melanjutkan.`, `Open image: ${img.name}. Choose a print type to continue.`)}</p>}
-            <RecentList items={recent} thumbs={thumbs} onOpen={openRecent} onRemove={removeRecent} />
+            {!WEB && <RecentList items={recent} thumbs={thumbs} onOpen={openRecent} onRemove={removeRecent} />}
             <label className="remember">
               <input type="checkbox" checked={rememberMode} onChange={(e) => setRememberMode(e.target.checked)} />
               <span>{L('Ingat pilihan saya (langsung dibuka berikutnya; halaman ini tetap bisa dibuka lewat logo StudioZea)', 'Remember my choice (open it directly next time; this page stays one click away on the StudioZea logo)')}</span>
@@ -1424,7 +1446,7 @@ export default function App() {
           <Icon name="alert" />
           <span>
             {warningText(w)}
-            {w.code === 'res' && lowRes && !ai && aiK && (
+            {!WEB && w.code === 'res' && lowRes && !ai && aiK && (
               <> <button className="link" type="button" onClick={() => runAi()}>{L('Perbesar AI', 'AI Upscale')} {aiK}×</button></>
             )}
           </span>
@@ -1455,7 +1477,7 @@ export default function App() {
           <button className="link" type="button" disabled={!!ai} onClick={backToOriginal} title={aiFrom.path}>{L('pakai gambar asli', 'use the original')}</button>
         </p>
       )}
-      <Row label={L('Perbesar AI', 'AI Upscale')}
+      {!WEB && <Row label={L('Perbesar AI', 'AI Upscale')}
         hint={L('AI (Real-ESRGAN, di komputer ini, tanpa internet) membesarkan gambar kecil 2× atau 4× dan menajamkan detail. Hasilnya langsung dipakai (Ctrl Z kembali ke asli); file PNG baru dibuat di samping proyek saat proyek disimpan. File asli tidak berubah. Pakai bila resolusi efektif di bawah ' + LOW_DPI + ' DPI. Kehalusan dan perangkat AI: menu ⚙ Pengaturan.',
           'AI (Real-ESRGAN, on this computer, no internet) enlarges small images 2× or 4× and sharpens the detail. The result is used at once (Ctrl Z goes back); a PNG file is written next to the project when you save it. The original stays unchanged. Use it below ' + LOW_DPI + ' effective DPI. AI style and device: ⚙ Settings menu.')}
         note={!img ? null : !aiK ? L('Gambar sudah terlalu besar untuk AI (hasil maks. 40 Mpx).', 'Image too large for AI (result max. 40 MP).') : !effDpi ? null
@@ -1470,7 +1492,7 @@ export default function App() {
             <Icon name="sparkles" /><span>{aiK ? L(`Perbesar ${aiK}×`, `Upscale ${aiK}×`) : L('Perbesar', 'Upscale')}</span>
           </button>
         )}
-      </Row>
+      </Row>}
       <Row label="Auto-trim" hint={L('Potong ruang kosong di sekeliling desain, jadi ukuran cetak = ukuran desainnya.', 'Cut the empty space around the design, so the print size = the design size.')}>
         <input type="checkbox" checked={s.autoTrim} onChange={(e) => set({ autoTrim: e.target.checked })} />
       </Row>
@@ -1616,8 +1638,9 @@ export default function App() {
       )}
       {s.halftoneOn && (
         <Row label={L('Lindungi teks', 'Protect text')}
-          hint={L('AI mencari tulisan di desain dan mencetaknya sebagai teks (padat atau titik halus, di bawah); bagian lain tetap halftone. Jadi tulisan kecil tidak pecah. Tulisan yang terlewat atau salah bisa diatur dengan Kuas teks.', 'AI finds the text in the design and prints it as text (solid or fine dots, below); the rest stays halftone, so small text does not break up. Fix missed or wrong areas with the Text brush.')}
-          note={!s.protectText ? null : !res || !current ? L('Mencari tulisan…', 'Finding text…') : res.text_words == null ? L('Detektor teks tidak jalan; pakai kuas Teks.', 'Text detector not available; use the Text brush.') : res.text_words === 0 ? L('Tidak ada tulisan ditemukan; pakai kuas Teks bila perlu.', 'No text found; use the Text brush if needed.') : L(`${res.text_words} tulisan ditemukan`, `${res.text_words} text areas found`)}>
+          hint={WEB ? L('Tulisan yang Anda tandai dengan Kuas teks (atau laso / poligon) dicetak sebagai teks (padat atau titik halus, di bawah); bagian lain tetap halftone. Jadi tulisan kecil tidak pecah. Pencarian tulisan otomatis (AI) ada di aplikasi desktop.', 'The text you mark with the Text brush (or lasso / polygon) prints as text (solid or fine dots, below); the rest stays halftone, so small text does not break up. Automatic text finding (AI) is in the desktop app.')
+            : L('AI mencari tulisan di desain dan mencetaknya sebagai teks (padat atau titik halus, di bawah); bagian lain tetap halftone. Jadi tulisan kecil tidak pecah. Tulisan yang terlewat atau salah bisa diatur dengan Kuas teks.', 'AI finds the text in the design and prints it as text (solid or fine dots, below); the rest stays halftone, so small text does not break up. Fix missed or wrong areas with the Text brush.')}
+          note={!s.protectText ? null : WEB ? L('Tandai tulisan dengan Kuas teks.', 'Mark the text with the Text brush.') : !res || !current ? L('Mencari tulisan…', 'Finding text…') : res.text_words == null ? L('Detektor teks tidak jalan; pakai kuas Teks.', 'Text detector not available; use the Text brush.') : res.text_words === 0 ? L('Tidak ada tulisan ditemukan; pakai kuas Teks bila perlu.', 'No text found; use the Text brush if needed.') : L(`${res.text_words} tulisan ditemukan`, `${res.text_words} text areas found`)}>
           <input type="checkbox" checked={!!s.protectText} onChange={(e) => set({ protectText: e.target.checked })} />
         </Row>
       )}
@@ -1637,7 +1660,7 @@ export default function App() {
           {textStrokes > 0 && <button className="link" type="button" title={L('Buang semua area teks buatan sendiri (kuas, laso, poligon)', 'Remove all hand-made text areas (brush, lasso, polygon)')} onClick={() => clearStrokes(true)}>{L(`reset (${textStrokes})`, `reset (${textStrokes})`)}</button>}
         </Row>
       )}
-      {textBrushes && (
+      {textBrushes && !WEB && (
         <Row label={L('Area dari AI', 'AI areas')}
           hint={L('Pakai: tulisan yang ditemukan AI ikut dilindungi (bisa dikurangi dengan Bukan teks). Abaikan: semua area AI dibuang, hanya area yang Anda buat sendiri dengan kuas / laso / poligon yang dilindungi.', 'Use: the text the AI found is protected (trim it with Not text). Ignore: all AI areas are dropped, only the areas you make with brush / lasso / polygon are protected.')}>
           <Seg value={s.textAi === false ? 'off' : 'on'} onChange={(v) => set({ textAi: v === 'on' })} options={[['on', L('Pakai', 'Use')], ['off', L('Abaikan', 'Ignore')]]} />
@@ -2225,7 +2248,7 @@ export default function App() {
       </Row>
       <h4 className="subhead">{L('Output film', 'Film output')}</h4>
       <Row label={L('Format', 'Format')} hint={L('ZIP: satu file berisi film PNG per tinta, hasil simulasi dan lembar info (PDF + teks). PNG: file-file yang sama, terpisah di folder. PDF: satu file, halaman 1 lembar info, lalu satu halaman per film di ukuran asli (siap cetak film). PSD: satu file Photoshop dengan spot channel per film (nama dan warna tinta), plus lembar info PDF.', 'ZIP: one file with a PNG film per ink, the simulated print and the info sheet (PDF + text). PNG: the same files, separate in the folder. PDF: one file, page 1 the info sheet, then one page per film at real size (ready for film printing). PSD: one Photoshop file with a spot channel per film (ink name and colour), plus the info sheet PDF.')}>
-        <Seg value={s.sepFormat} onChange={(v) => set({ sepFormat: v })} options={[['zip', 'ZIP'], ['png', 'PNG'], ['pdf', 'PDF'], ['psd', 'PSD']]} />
+        <Seg value={WEB && s.sepFormat === 'png' ? 'zip' : s.sepFormat} onChange={(v) => set({ sepFormat: v })} options={WEB ? [['zip', 'ZIP'], ['pdf', 'PDF'], ['psd', 'PSD']] : [['zip', 'ZIP'], ['png', 'PNG'], ['pdf', 'PDF'], ['psd', 'PSD']]} />
       </Row>
       <Row label={L('Tanda register', 'Registration')} hint={L('Posisi tanda register di tepi setiap film (tengah atas, bawah, kiri, kanan) dan tanda sudut di keempat pojok desain. Posisinya sama di semua film, jadi film bisa disamakan di meja lampu dan di mesin.', 'Where the registration marks go on the border of every film (middle of the top, bottom, left, right) and corner marks at the four corners of the design. They are in the same place on every film, so the films line up on a light table and on press.')}>
         <div className="sizes regsides">
@@ -2537,10 +2560,10 @@ function TexturePicker({ layer, onChange }) {
             ))}
           </div>
         ))}
-        <button type="button" className="tex" disabled={adding} onClick={addFiles} title={L('Tambah satu atau banyak file tekstur (PNG/JPG/TIFF/WebP). Disimpan di pustaka aplikasi, tidak perlu upload lagi.', 'Add one or more texture files (PNG/JPG/TIFF/WebP). They stay in the app library, no need to add them again.')}>
+        {!WEB && <button type="button" className="tex" disabled={adding} onClick={addFiles} title={L('Tambah satu atau banyak file tekstur (PNG/JPG/TIFF/WebP). Disimpan di pustaka aplikasi, tidak perlu upload lagi.', 'Add one or more texture files (PNG/JPG/TIFF/WebP). They stay in the app library, no need to add them again.')}>
           <span className="texnone">{adding ? '…' : '+'}</span>
           <span className="texname">{adding ? L('Menambahkan…', 'Adding…') : L('Tambah…', 'Add…')}</span>
-        </button>
+        </button>}
       </div>
       {err && <p className="error">{err}</p>}
       {nOwn > 0 && <p className="small">{L(`★ = pustaka saya (${nOwn}), tersimpan di aplikasi.`, `★ = my library (${nOwn}), kept in the app.`)}</p>}

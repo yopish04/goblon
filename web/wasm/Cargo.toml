@@ -1,0 +1,32 @@
+[package]
+name = "studiozea-web"
+# the same number as the desktop app (app/src-tauri/Cargo.toml): the info sheet shows it
+version = "0.2.4"
+edition = "2021"
+description = "StudioZea in the browser: the engine as WebAssembly in a Web Worker"
+license = "UNLICENSED"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# no graphics card (AI upscale) and no text detector: the light version
+studiozea-engine = { path = "../../engine", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+base64 = "0.22"
+zip = { version = "4", default-features = false }
+wasm-bindgen = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# the browser's clock (Date.now)
+js-sys = "0.3"
+# the engine's rayon on the browser's cores (Web Workers on shared memory): only in
+# the `threads` build (web/build.sh), which needs nightly Rust, the std rebuilt with
+# atomics, and a page served cross-origin isolated (COOP + COEP headers)
+wasm-bindgen-rayon = { version = "1.3", optional = true }
+
+[features]
+threads = ["dep:wasm-bindgen-rayon"]
