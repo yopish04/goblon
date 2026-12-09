@@ -434,6 +434,7 @@ const INK_NAMES = [
   [[255, 230, 0], 'Kuning', 'Yellow'], [[250, 180, 30], 'Kuning emas', 'Gold'], [[245, 120, 20], 'Oranye', 'Orange'],
   [[220, 30, 30], 'Merah', 'Red'], [[150, 20, 10], 'Merah tua', 'Dark red'], [[110, 10, 30], 'Marun', 'Maroon'],
   [[240, 120, 160], 'Pink', 'Pink'], [[230, 40, 130], 'Magenta', 'Magenta'], [[120, 40, 150], 'Ungu', 'Purple'],
+  [[68, 0, 153], 'Violet', 'Violet'],
   [[30, 70, 190], 'Biru royal', 'Royal blue'], [[20, 30, 90], 'Navy', 'Navy'], [[90, 170, 230], 'Biru muda', 'Light blue'],
   [[0, 160, 170], 'Tosca', 'Teal'], [[30, 150, 60], 'Hijau', 'Green'], [[20, 80, 40], 'Hijau tua', 'Dark green'],
   [[150, 200, 60], 'Hijau muda', 'Light green'], [[120, 70, 30], 'Coklat', 'Brown'], [[240, 190, 150], 'Kulit', 'Skin'],
@@ -464,7 +465,17 @@ export function inkName(rgb, role) {
   }
   return [best[1], best[2]]
 }
-export const rgbHex = (c) => '#' + c.map((v) => v.toString(16).padStart(2, '0')).join('')
+/** names that repeat (two inks near the same common colour) get 2, 3…: each film keeps
+ * its own name in the ink list, the film picker, the files and the info sheet */
+export function uniqueNames(names) {
+  const seen = new Map()
+  return names.map((n) => {
+    const k = (seen.get(n) || 0) + 1
+    seen.set(n, k)
+    return k > 1 ? `${n} ${k}` : n
+  })
+}
+export const rgbHex =(c) => '#' + c.map((v) => v.toString(16).padStart(2, '0')).join('')
 export const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16))
 
 /** registration mark symbols: setting -> engine name */

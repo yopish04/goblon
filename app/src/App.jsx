@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import logoMark from './logo-mark.svg'
-import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode, toMarks, marksMinMargin, REG_SHAPES } from './presets.js'
+import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, uniqueNames, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode, toMarks, marksMinMargin, REG_SHAPES } from './presets.js'
 import { BRANDS } from './merek.js'
 import { STD, STD_ID, ALL_ID, allCatalog, inkKind, catalogPalette, inkTitle, inkRef, inkLine, splitLine, findInk, okCatalogs, readXlsx, catalogsFromSheets, hexToRgb8, lab8, nearestIn, brandName, inkShort } from './katalog.js'
 import CanvasViewer from './CanvasViewer.jsx'
@@ -771,7 +771,7 @@ export default function App() {
   // sablon: the films (black on white with registration marks), the simulated print and
   // an info page (inks, sizes, print order, notes): one ZIP, separate PNG files, one PDF
   // or one PSD (s.sepFormat)
-  const filmNames = () => (res?.films || []).map(filmLabel)
+  const filmNames = () => uniqueNames((res?.films || []).map(filmLabel))
   const FORMAT_EXT = { zip: ['ZIP', 'zip'], png: ['PNG', 'png'], pdf: ['PDF', 'pdf'], psd: ['Photoshop (PSD)', 'psd'] }
   const shirtText = () => (s.shirtType === 'hitam' ? L('Hitam', 'Black') : s.shirtType === 'putih' ? L('Putih', 'White') : L(`Warna ${s.shirtColor}`, `Colour ${s.shirtColor}`))
   const setText = () => {
@@ -1080,7 +1080,7 @@ export default function App() {
         const r = await invoke('sep_batch_one', { path: files[i], job: js, sep, fitCm })
         const base = name.replace(/\.[^.]+$/, '')
         const out = `${dir}${slash}${base}_${r.width_cm.toFixed(0)}x${r.height_cm.toFixed(0)}cm_sablon_${r.films.length}film.png`
-        const w = await invoke('sep_export', { path: out, names: r.films.map(filmLabel), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true, out: filmOut(name) })
+        const w = await invoke('sep_export', { path: out, names: uniqueNames(r.films.map(filmLabel)), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true, out: filmOut(name) })
         ok++
         it = { i, n, name, state: 'ok', frac: 1, msg: w[0], films: r.films.length }
       } catch (e) {
@@ -1314,7 +1314,7 @@ export default function App() {
           <select className="filmpick" value={filmView ?? ''} title={L('Lihat simulasi hasil cetak, atau satu film (hitam = tinta)', 'Show the simulated print, or one film (black = ink)')}
             onChange={(e) => setFilmView(e.target.value === '' ? null : Number(e.target.value))}>
             <option value="">{L('Simulasi semua tinta', 'All inks (simulated)')}</option>
-            {res.films.map((f, i) => <option key={i} value={i}>{L('Film', 'Film')} {i + 1}: {filmLabel(f)}</option>)}
+            {filmNames().map((n, i) => <option key={i} value={i}>{L('Film', 'Film')} {i + 1}: {n}</option>)}
           </select>
         )}
         {mode === 'asli' && img && !cropping && (
@@ -1994,6 +1994,14 @@ export default function App() {
       </div>
     </div>
   )
+  // an ink row's role: its film's, else the last white over an underbase is the highlight
+  const rowRole = (r, f) => (f ? f.role : r.i === inkList.length - 1 && r.ink.rgb.every((v) => v === 255) && hasBase ? 'highlight' : 'ink')
+  // the rows' titles; a name that repeats gets 2, 3… (as the films do)
+  const rowTitles = uniqueNames(inkRows.map((r) => {
+    if (r.base) return '\u0000underbase'
+    const role = rowRole(r, sepFilms?.find((f) => f.src === r.i))
+    return role === 'ink' ? inkInfo(r.ink)?.title || L(...inkName(r.ink.rgb, role)) : L(...inkName(r.ink.rgb, role))
+  }))
   const sectionWarna = (
     <>
       <Row label="Preset" hint={L('Film PRO: dipelajari dari film pecah warna buatan tangan (CorelDRAW) untuk kaos band: 35 LPI, warna titik di atas titik 22,5°, film putih (underbase + highlight) di sudut sendiri 7,5° supaya tidak moire dan tetap rapi bila screen putih sedikit bergeser, putih maks. 85 % di gradasi (gradasi halus), tinta warna kuat, tulisan / logo padat seperti film block. Warna diutamakan sama dengan desain; naikkan Hemat tinta bila ingin lebih hemat. Standar: pengaturan bawaan StudioZea.', 'PRO films: learnt from hand-made film separations (CorelDRAW) for band shirts: 35 LPI, colours dot on dot at 22.5°, the white films (underbase + highlight) on their own 7.5° angle so there is no moiré and the print stays clean when the white screen shifts a little, at most 85 % white in gradients (smooth gradients), strong inks, lettering / logos solid like a block film. Colour comes first; raise the Ink saver to use less ink. Standard: the StudioZea defaults.')}>
@@ -2094,10 +2102,10 @@ export default function App() {
             )
           }
           const { ink, i } = r
-          const role = f ? f.role : i === inkList.length - 1 && ink.rgb.every((v) => v === 255) && hasBase ? 'highlight' : 'ink'
+          const role = rowRole(r, f)
           const label = inkLabel(ink.rgb, role, ink.name)
           const info = inkInfo(ink)
-          const title = role === 'ink' ? info?.title || L(...inkName(ink.rgb, role)) : L(...inkName(ink.rgb, role))
+          const title = rowTitles[k]
           const ref = role === 'ink' ? info?.ref || '' : info && info.cat?.id !== STD_ID ? info.title : ''
           const kind = role === 'ink' ? info?.kind || null : null
           // an ink from outside the chosen brand (added because the brand lacks it)
