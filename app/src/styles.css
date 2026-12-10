@@ -227,7 +227,7 @@ button.sw:hover { transform: scale(1.08); }
 .sw.on { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 .mockinfo { position: absolute; left: 10px; bottom: 10px; max-width: calc(100% - 20px); padding: 4px 9px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: var(--shadow-1); pointer-events: none; }
 .mockinfo .warnc { color: var(--warn, #b45309); font-weight: 600; }
-.mockbusy { position: absolute; right: 10px; top: 10px; padding: 4px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text); font-size: 12px; pointer-events: none; }
+.mockbusy, .mocknote { position: absolute; right: 10px; top: 10px; padding: 4px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text); font-size: 12px; pointer-events: none; }
 .mockempty { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 80%; padding: 8px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); text-align: center; pointer-events: none; }
 .statusbar { display: flex; gap: 12px; align-items: center; padding: 4px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12px; min-height: 28px; }
 .statusbar .grow { flex: 1; }

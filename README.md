@@ -306,7 +306,7 @@ jalan.
 |---|---|
 | `engine/` | engine Rust (halftone, hapus background, resize, PNG, Perbesar AI). Ada juga `studiozea-cli` |
 | `engine/models/` | bobot AI Real-ESRGAN Compact (BSD-3-Clause, lihat `LICENSE-Real-ESRGAN`) dan detektor teks PP-OCRv4 (Apache-2.0, lihat `LICENSE-PaddleOCR`), ikut di dalam aplikasi |
-| `tools/` | konversi bobot AI dan pembuat data uji AI (butuh PyTorch, hanya untuk pengembang) |
+| `tools/` | konversi bobot AI dan pembuat data uji AI (butuh PyTorch), dan `tools/mockup/kaos3d.py`: pembuat kaos 3D Studio Mockup (butuh Blender sebagai modul Python). Hanya untuk pengembang |
 | `app/` | aplikasi desktop Tauri 2 + React |
 | `textures/` | pustaka tekstur vintage; setiap file di sini ikut ke aplikasi saat dibuild |
 | `prototype/` | engine acuan Python (spesifikasi). Engine Rust harus identik piksel per piksel dengannya |
@@ -326,6 +326,20 @@ cargo run --release -p studiozea-engine --bin studiozea-cli -- kecil.jpg besar.p
 # aplikasi (butuh Node 22 dan Rust; di Linux juga webkit2gtk-4.1)
 cd app && npm ci && npx tauri build      # installer di target/release/bundle/
 cd app && npx tauri dev                  # mode pengembangan
+```
+
+Kaos realistis di Studio Mockup (`app/src/assets/mockup/`) dibuat oleh
+`tools/mockup/kaos3d.py`: kaos dari pola jahitnya sendiri (tanpa foto atau aset orang
+lain), dirender Cycles, lalu diubah jadi peta cahaya, kilap, bayangan dan posisi pola per
+piksel. Untuk membuat ulang (sekitar 25 menit di 4 inti):
+
+```bash
+pip install bpy OpenEXR pillow scipy        # Blender sebagai modul Python
+for s in depan belakang; do
+  python tools/mockup/kaos3d.py shape  --side $s --dir kerja
+  python tools/mockup/kaos3d.py render --side $s --dir kerja --res 2400 --samples 64
+  python tools/mockup/kaos3d.py maps   --side $s --dir kerja --out app/src/assets/mockup
+done
 ```
 
 Kalau algoritma di `prototype/studiozea_ref.py` diubah: jalankan

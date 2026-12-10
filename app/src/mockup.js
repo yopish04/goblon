@@ -527,6 +527,30 @@ function bend(grid, gw, gh, gs, dmax) {
   return { bx, by }
 }
 
+/** the table / backdrop: a soft radial light, or nothing (transparent) */
+function backdrop(W, H, bg) {
+  const canvas = document.createElement('canvas')
+  canvas.width = W
+  canvas.height = H
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  const BG = { terang: ['#f3f2ef', '#dcd9d4'], putih: ['#ffffff', '#efefef'], gelap: ['#3a3a3d', '#1c1c1e'] }[bg]
+  if (BG) {
+    const gr = ctx.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.5, Math.max(W, H) * 0.75)
+    gr.addColorStop(0, BG[0])
+    gr.addColorStop(1, BG[1])
+    ctx.fillStyle = gr
+    ctx.fillRect(0, 0, W, H)
+  }
+  return { canvas, ctx }
+}
+
+/** the shirt colour as cloth (linear): black cloth is never #000 in a photo */
+function fabric(hex) {
+  const lin = hexRgb8(hex).map((v) => LIN[v])
+  const mx = Math.max(...lin)
+  return mx < 0.0095 ? lin.map((v) => v + 0.0095 - mx) : lin
+}
+
 /**
  * The drawn shirt for a canvas of W x H px: everything that does not depend on the
  * print, made once (cached by the caller) and reused while the print moves.
@@ -539,19 +563,7 @@ export function kaosScene(W, H, o) {
   const m = { k, ox: W / 2 - (box.x0 + box.side / 2) * k, oy: H / 2 - (box.y0 + box.side / 2) * k }
   const n = W * H
   // background with the shirt's soft shadow
-  const bgc = document.createElement('canvas')
-  bgc.width = W
-  bgc.height = H
-  const b = bgc.getContext('2d', { willReadFrequently: true })
-  const BG = { terang: ['#f3f2ef', '#dcd9d4'], putih: ['#ffffff', '#efefef'], gelap: ['#3a3a3d', '#1c1c1e'] }[o.bg]
-  if (BG) {
-    const gr = b.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.5, Math.max(W, H) * 0.75)
-    gr.addColorStop(0, BG[0])
-    gr.addColorStop(1, BG[1])
-    b.fillStyle = gr
-    b.fillRect(0, 0, W, H)
-  }
-  const shirtRgb = hexRgb8(o.shirt)
+  const { canvas: bgc, ctx: b } = backdrop(W, H, o.bg)
   const det = detailLayer(S, o.side, m, W, H)
   b.save()
   b.shadowColor = o.bg === 'gelap' ? 'rgba(0,0,0,0.55)' : 'rgba(0,0,0,0.28)'
@@ -591,10 +603,7 @@ export function kaosScene(W, H, o) {
       shade[i] = coarse * (dd[i * 4] / 128) * (1 + grainK * grain(x, y))
     }
   }
-  // the shirt colour as cloth: black cloth is never #000 in a photo
-  const lin = shirtRgb.map((v) => LIN[v])
-  const mx = Math.max(...lin)
-  const fab = mx < 0.0095 ? lin.map((v) => v + 0.0095 - mx) : lin
+  const fab = fabric(o.shirt)
   // the shirt without the print (what the print is drawn into)
   const base = new Uint8ClampedArray(n * 4)
   const sheenK = 0.25
@@ -622,6 +631,198 @@ export function kaosScene(W, H, o) {
   // the print follows the folds a little: at most ~1.2 mm
   const { bx, by } = bend(grid, gw, gh, gs, 0.12 * k * fold)
   return { kind: 'kaos', W, H, m, S, fab, mask, shade, base, bg, sheenK, gs, gw, gh, half: 0.5, bx, by }
+}
+
+// ---------------------------------------------------------------- the realistic shirt
+// Maps rendered from a 3D T-shirt (tools/mockup/kaos3d.py: made from its sewing pattern,
+// lying flat on a table with soft folds, path traced; size L), per pixel: the light on
+// the cloth (shade; 1 = the middle of the chest), its sheen (gloss), the shirt and its
+// shadow as alpha for a black and for a white shirt, the share of the pixel where a print
+// can go and there the sewing pattern's place (cm). A shirt of colour c is
+// c * shade + gloss over the table, in linear light; the print is laid onto the cloth by
+// the pattern's place, so it bends with the folds and takes their light.
+
+// the shirt's light gets a soft shoulder above KNEE (linear) instead of a hard clip, as a
+// camera's tone curve does: a white shirt keeps its folds (white ink in the middle of the
+// chest: 251 instead of 255; everything below sRGB ~237 is untouched)
+const KNEE = 0.85
+const ROLL = new Float32Array(2 * FINE + 1) // linear 0..2 -> 0..1
+for (let i = 0; i <= 2 * FINE; i++) {
+  const v = i / FINE
+  ROLL[i] = v <= KNEE ? v : KNEE + (1 - KNEE) * Math.tanh((v - KNEE) / (1 - KNEE))
+}
+const roll = (v) => (v <= KNEE ? v : ROLL[v >= 2 ? 2 * FINE : (v * FINE + 0.5) | 0])
+
+/** the maps (kaos3d.js: Uint8 per pixel, res x res) resampled to n x n px in linear
+ *  light: {n, sh, gl, ab, aw, pm} as Float32Arrays */
+export function realMaps(maps, n) {
+  const R = maps.res
+  const sq = (max) => Float32Array.from({ length: 256 }, (_, i) => (i / 255) ** 2 * max)
+  const unit = Float32Array.from({ length: 256 }, (_, i) => i / 255)
+  const one = (src, lut) => {
+    if (n === R) return Float32Array.from(src, (v) => lut[v])
+    const tx = taps(R, n)
+    const row = new Float32Array(n * R)
+    for (let y = 0; y < R; y++) {
+      const o = y * R
+      for (let j = 0; j < n; j++) {
+        let acc = 0
+        const base = j * tx.max
+        const x0 = o + tx.x0[j]
+        for (let k = 0; k < tx.cnt[j]; k++) acc += lut[src[x0 + k]] * tx.w[base + k]
+        row[y * n + j] = acc
+      }
+    }
+    const d = new Float32Array(n * n)
+    for (let i = 0; i < n; i++) {
+      const base = i * tx.max
+      const o = i * n
+      for (let k = 0; k < tx.cnt[i]; k++) {
+        const wgt = tx.w[base + k]
+        const r = (tx.x0[i] + k) * n
+        for (let q = 0; q < n; q++) d[o + q] += row[r + q] * wgt
+      }
+    }
+    return d
+  }
+  return {
+    n,
+    sh: one(maps.shade, sq(maps.meta.shade.max)),
+    gl: one(maps.gloss, sq(maps.meta.gloss.max)),
+    ab: one(maps.ab, unit),
+    aw: one(maps.aw, unit),
+    pm: one(maps.pm, unit),
+  }
+}
+
+/**
+ * The realistic shirt for a canvas of W x H px from realMaps(maps, min(W, H)): the
+ * shirt in its colour on the backdrop, and what compose needs to lay a print onto it.
+ * Other sizes than L: the same shirt with the print scaled by 52 cm / the size's chest
+ * width (about the collar seam), so it shows how big the print is on that shirt.
+ * o: {side, size, shirt (hex), bg}
+ */
+export function realScene(rm, maps, W, H, o) {
+  const n = rm.n
+  const offX = Math.floor((W - n) / 2)
+  const offY = Math.floor((H - n) / 2)
+  const fr = maps.meta.frame
+  const kL = n / fr.side
+  const mL = { k: kL, ox: offX - fr.x0 * kL, oy: offY - fr.y0 * kL } // render cm -> px
+  const S = kaosShape(o.size)
+  const SL = kaosShape('L')
+  const ks = maps.meta.shape.W / S.W
+  const neck = (q) => (o.side === 'depan' ? q.fd : q.bd)
+  const m = { k: kL * ks, ox: mL.ox, oy: mL.oy + (neck(SL) - neck(S) * ks) * kL } // this size's cm -> px
+  const { canvas: bgc, ctx } = backdrop(W, H, o.bg)
+  const bg = ctx.getImageData(0, 0, W, H).data
+  bgc.width = bgc.height = 0
+  const fab = fabric(o.shirt)
+  const lw = Math.min(1, lum(fab[0], fab[1], fab[2]))
+  const clear = o.bg === 'transparan'
+  const A = new Float32Array(n * n) // the shirt and its shadow for this colour
+  for (let k = 0; k < n * n; k++) A[k] = rm.ab[k] + lw * (rm.aw[k] - rm.ab[k])
+  const base = new Uint8ClampedArray(bg)
+  for (let y = 0; y < n; y++) {
+    const yy = y + offY
+    if (yy < 0 || yy >= H) continue
+    for (let x = 0; x < n; x++) {
+      const xx = x + offX
+      if (xx < 0 || xx >= W) continue
+      const k = y * n + x
+      const a = A[k]
+      if (a <= 0.002) continue
+      const q = (yy * W + xx) * 4
+      const sh = rm.sh[k]
+      const gl = rm.gl[k]
+      for (let c = 0; c < 3; c++) {
+        const col = roll(fab[c] * sh + gl) // light from the shirt (premultiplied by its share)
+        base[q + c] = clear ? enc(col / a) : enc(col + (1 - a) * LIN[bg[q + c]])
+      }
+      base[q + 3] = clear ? Math.round(255 * a) : 255
+    }
+  }
+  return { kind: 'kaos', real: true, W, H, m, mL, S, n, offX, offY, rm, A, fab, base, bg, clear, uv: maps.uv, R: maps.res }
+}
+
+/** compose for the realistic shirt: each pixel of the printable cloth looks up its
+ *  place in the sewing pattern, and so in the print (rect: the print's place as if the
+ *  shirt were flat, canvas px) */
+function composeReal(sc, lay, rect, out) {
+  out.set(sc.base)
+  if (!lay || !(rect.w >= 1 && rect.h >= 1)) return out
+  const { W, n, offX, offY, mL, fab, bg, clear, rm, A, uv } = sc
+  const pad = Math.ceil(2.5 * mL.k) // the cloth lies up to ~2 cm off its flat place
+  const x0 = Math.max(0, offX, Math.floor(rect.x) - pad)
+  const x1 = Math.min(W, offX + n, Math.ceil(rect.x + rect.w) + pad)
+  const y0 = Math.max(0, offY, Math.floor(rect.y) - pad)
+  const y1 = Math.min(sc.H, offY + n, Math.ceil(rect.y + rect.h) + pad)
+  if (x0 >= x1 || y0 >= y1) return out
+  const sx = lay.w / rect.w
+  const sy = lay.h / rect.h
+  const lw = lay.w
+  const lh = lay.h
+  const d = lay.d
+  const f = sc.R / n / uv.step // canvas px -> uv grid nodes
+  const gn = uv.n
+  const gu = uv.u
+  const gv = uv.v
+  for (let y = y0; y < y1; y++) {
+    const gy = Math.min(gn - 1.001, Math.max(0, (y - offY + 0.5) * f - 0.5 / uv.step))
+    const j = gy | 0
+    const ty = gy - j
+    for (let x = x0; x < x1; x++) {
+      const k = (y - offY) * n + (x - offX)
+      const p = rm.pm[k]
+      if (p <= 0.002) continue
+      const gx = Math.min(gn - 1.001, Math.max(0, (x - offX + 0.5) * f - 0.5 / uv.step))
+      const ii = gx | 0
+      const tx = gx - ii
+      const n0 = j * gn + ii
+      const n1 = n0 + gn
+      const u = (gu[n0] * (1 - tx) + gu[n0 + 1] * tx) * (1 - ty) + (gu[n1] * (1 - tx) + gu[n1 + 1] * tx) * ty
+      const v = (gv[n0] * (1 - tx) + gv[n0 + 1] * tx) * (1 - ty) + (gv[n1] * (1 - tx) + gv[n1 + 1] * tx) * ty
+      // print cells (centres at +0.5), bilinear; outside the print: no ink, all shirt
+      const lx = (mL.ox + u * mL.k - rect.x) * sx - 0.5
+      const ly = (mL.oy + v * mL.k - rect.y) * sy - 0.5
+      if (lx <= -1 || ly <= -1 || lx >= lw || ly >= lh) continue
+      const cx = Math.floor(lx)
+      const cy = Math.floor(ly)
+      const fx = lx - cx
+      const fy = ly - cy
+      let s0 = 0
+      let s1 = 0
+      let s2 = 0
+      let T = 0
+      for (let t = 0; t < 4; t++) {
+        const ax = cx + (t & 1)
+        const ay = cy + (t >> 1)
+        const wgt = (t & 1 ? fx : 1 - fx) * (t >> 1 ? fy : 1 - fy)
+        if (ax < 0 || ay < 0 || ax >= lw || ay >= lh) {
+          T += wgt
+          continue
+        }
+        const q = (ay * lw + ax) * 4
+        s0 += d[q] * wgt
+        s1 += d[q + 1] * wgt
+        s2 += d[q + 2] * wgt
+        T += d[q + 3] * wgt
+      }
+      if (T >= 0.99995) continue
+      const sh = rm.sh[k]
+      const gl = rm.gl[k]
+      const cov = 1 - T
+      const a = A[k]
+      const q = (y * W + x) * 4
+      for (let c = 0; c < 3; c++) {
+        const P = fab[c] * sh + gl // the shirt here
+        const o = (c === 0 ? s0 : c === 1 ? s1 : s2) * sh + cov * gl + T * P // ink takes the cloth's light; shirt between the dots
+        const col = roll(P + p * (o - P)) // only the printable share of the pixel
+        out[q + c] = clear ? enc(a > 0 ? col / a : 0) : enc(col + (1 - a) * LIN[bg[q + c]])
+      }
+    }
+  }
+  return out
 }
 
 /**
@@ -711,6 +912,7 @@ export function photoColour(sc, rect) {
  * ref = photoRef(...). Only the print's box is computed; the rest is the scene as it is.
  */
 export function compose(sc, lay, rect, out, ref = 0.2) {
+  if (sc.real) return composeReal(sc, lay, rect, out)
   out.set(sc.base)
   if (!lay || !(rect.w >= 1 && rect.h >= 1)) return out
   const { W, H, gs, gw, gh, bx, by, half } = sc
