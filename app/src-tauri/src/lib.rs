@@ -1121,7 +1121,7 @@ fn gpu_disable(app: &tauri::AppHandle, name: &str, reason: &str) {
     *GPU.lock().unwrap_or_else(|e| e.into_inner()) = GpuState::Off(format!("{name}: {reason}"));
     if let Some(f) = gpu_file(app) {
         let _ = std::fs::create_dir_all(f.parent().unwrap_or(std::path::Path::new(".")));
-        let _ = write_atomic(&f, &serde_json::json!({ "name": name, "reason": reason }).to_string());
+        let _ = write_atomic(&f, serde_json::json!({ "name": name, "reason": reason }).to_string());
     }
 }
 
@@ -2686,9 +2686,9 @@ fn config_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 /// write via a temporary file + rename, so a crash never leaves a half-written file
-fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+fn write_atomic(path: &std::path::Path, data: impl AsRef<[u8]>) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
+    std::fs::write(&tmp, data).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
     std::fs::rename(&tmp, path).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))
 }
 
@@ -2740,6 +2740,62 @@ fn save_project(path: String, text: String) -> Result<(), String> {
         return Err(tr!("Proyek terlalu besar", "Project too large"));
     }
     write_atomic(&project_path(&path)?, &text)
+}
+
+/// base64 (standard alphabet, padding and line breaks allowed) -> bytes; None if broken
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits, mut end) = (0u32, 0u32, false);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                end = true;
+                continue;
+            }
+            b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        if end {
+            return None; // data after the padding
+        }
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+const IMAGE_MAX: usize = 200 << 20;
+
+/// a picture made in the app (the mockup studio), sent as base64: PNG or JPG only, and
+/// the bytes must be one; returns the path
+#[tauri::command]
+fn save_image(path: String, b64: String) -> Result<String, String> {
+    let p = PathBuf::from(&path);
+    let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg")) {
+        return Err(tr!("Gambar harus berakhiran .png atau .jpg", "The picture must end in .png or .jpg"));
+    }
+    if b64.len() / 4 * 3 > IMAGE_MAX {
+        return Err(tr!("Gambar terlalu besar", "Picture too large"));
+    }
+    let bytes = b64_decode(&b64).ok_or_else(|| tr!("Data gambar rusak", "Broken picture data"))?;
+    let png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
+    let jpg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    if !(png || jpg) {
+        return Err(tr!("Data gambar rusak", "Broken picture data"));
+    }
+    write_atomic(&p, &bytes)?;
+    Ok(path)
 }
 
 #[tauri::command]
@@ -2812,6 +2868,7 @@ pub fn run() {
             load_config,
             save_config,
             save_project,
+            save_image,
             load_project,
             find_project_image,
             batch_export,
@@ -2840,6 +2897,16 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_decodes_and_refuses_junk() {
+        assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(b64_decode("aGVs\nbG8h").unwrap(), b"hello!");
+        assert_eq!(b64_decode("").unwrap(), b"");
+        assert_eq!(b64_decode("/+8=").unwrap(), [0xff, 0xef]);
+        assert!(b64_decode("aGVsbG8=x").is_none());
+        assert!(b64_decode("aGV*bG8=").is_none());
+    }
 
     #[test]
     fn engine_messages_translate_words_not_paths() {

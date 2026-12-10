@@ -1,0 +1,526 @@
+// Mockup studio: the print as it comes out (the result preview, mixed in linear light) on
+// a T-shirt drawn here, front or back, at its real size in cm, or on the user's own photo
+// of a blank shirt. The print is moved with the mouse or a finger; on a photo it is
+// also sized (corner, pinch, wheel). Saved as JPG or PNG (desktop: file dialog; web:
+// a download).
+import React, { useEffect, useRef, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { save } from '@tauri-apps/plugin-dialog'
+import Icon from './icons.jsx'
+import { Help, Menu, Seg, fmt } from './ui.jsx'
+import { L } from './i18n.js'
+import { WEB } from './platform.js'
+import { KAOS_SIZES, PLACES, compose, hexRgb8, kaosScene, kaosShape, photoColour, photoRef, photoScene, placeOf, printLayer } from './mockup.js'
+
+export const MOCK_DEFAULTS = {
+  src: 'kaos', // kaos | foto
+  side: 'depan', // depan | belakang
+  size: 'L',
+  bg: 'terang', // terang | putih | gelap | transparan
+  fold: 0.8, // folds of the cloth, 0..1
+  format: 'jpg', // jpg | png
+  at: { depan: { id: 'tengah' }, belakang: { id: 'tengah' } }, // a place preset, or {x, y} cm
+  photo: null, // {img, w, h, name, url, id}
+  pp: { cx: 0.5, top: 0.3, w: 0.3 }, // the print on the photo: centre x, top, width (share of the photo)
+}
+
+/** quick shirt colours: [hex, Indonesian, English] */
+const SWATCHES = [
+  ['#000000', 'Hitam', 'Black'],
+  ['#ffffff', 'Putih', 'White'],
+  ['#1c2541', 'Navy', 'Navy'],
+  ['#8e9094', 'Abu-abu', 'Grey'],
+  ['#5c1b2b', 'Marun', 'Maroon'],
+  ['#4b5335', 'Hijau army', 'Army green'],
+]
+
+const EXPORT_KAOS = 2400 // px, square
+const EXPORT_PHOTO_MAX = 3600 // px, longest side
+const MAX_VIEW_PX = 3.6e6 // canvas pixels on screen
+const SNAP_CM = 0.6
+
+let photoSeq = 0
+
+/** a picked photo as {img, w, h, url} for drawImage, or null when it cannot be decoded: an
+ *  <img> from a blob: URL (turned upright by its EXIF orientation everywhere), else, where
+ *  the page may not load blob: images (a strict content security policy, as in some
+ *  embedded viewers), decoded straight from the file */
+async function loadPhoto(f) {
+  const url = URL.createObjectURL(f)
+  try {
+    const img = await new Promise((ok, no) => {
+      const im = new Image()
+      im.onload = () => ok(im)
+      im.onerror = no
+      im.src = url
+    })
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) return { img, w: img.naturalWidth, h: img.naturalHeight, url }
+  } catch {
+    // blocked or not an image: try the file itself below
+  }
+  URL.revokeObjectURL(url)
+  if (typeof createImageBitmap !== 'function') return null
+  const bm = await createImageBitmap(f, { imageOrientation: 'from-image' })
+    .catch(() => createImageBitmap(f)) // a browser without 'from-image'
+    .catch(() => null)
+  return bm && bm.width > 0 && bm.height > 0 ? { img: bm, w: bm.width, h: bm.height, url: null } : null
+}
+
+const canvasIds = new WeakMap()
+let canvasSeq = 0
+const idOf = (c) => {
+  if (!canvasIds.has(c)) canvasIds.set(c, ++canvasSeq)
+  return canvasIds.get(c)
+}
+
+/** where the print goes on the scene, canvas px; pos = its place in cm (shirt) */
+function rectOf(sc, m, pr) {
+  if (sc.kind === 'kaos') {
+    const at = m.at[m.side] || { id: PLACES[m.side][0][0] }
+    const pos = at.id ? placeOf(m.side, at.id, sc.S, pr.w) : { x: at.x, y: at.y }
+    return { x: sc.m.ox + (pos.x - pr.w / 2) * sc.m.k, y: sc.m.oy + pos.y * sc.m.k, w: pr.w * sc.m.k, h: pr.h * sc.m.k, pos }
+  }
+  const im = sc.img
+  const w = m.pp.w * im.dw
+  return { x: im.ox + m.pp.cx * im.dw - w / 2, y: im.oy + m.pp.top * im.dh, w, h: (w * pr.h) / pr.w }
+}
+
+/** sRGB 0..255 -> CIE Lab (D65) */
+function lab([r, g, b]) {
+  const f = (v) => {
+    const c = v / 255
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  }
+  const [R, G, B] = [f(r), f(g), f(b)]
+  const X = (0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047
+  const Y = 0.2126 * R + 0.7152 * G + 0.0722 * B
+  const Z = (0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883
+  const t = (v) => (v > 0.008856 ? Math.cbrt(v) : 7.787 * v + 16 / 116)
+  return [116 * t(Y) - 16, 500 * (t(X) - t(Y)), 200 * (t(Y) - t(Z))]
+}
+const hex = (rgb) => '#' + rgb.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')
+
+/** the shirt setting for a cloth colour seen in a photo */
+function clothShirt(rgb) {
+  const [l, a, b] = lab(rgb)
+  const c = Math.hypot(a, b)
+  if (c < 8 && l < 22) return '#000000'
+  if (c < 8 && l > 86) return '#ffffff'
+  return hex(rgb)
+}
+
+const blobB64 = (blob) =>
+  new Promise((ok, no) => {
+    const r = new FileReader()
+    r.onload = () => ok(String(r.result).replace(/^data:[^,]*,/, ''))
+    r.onerror = () => no(r.error)
+    r.readAsDataURL(blob)
+  })
+
+/** the mockup at its export size, as a Blob */
+/** the halftone dot spacing in preview pixels */
+const periodOf = (canvas, pr, lpi) => (lpi > 0 && pr ? (canvas.width / pr.w) * (2.54 / lpi) : 0)
+
+async function renderFile(m, good, pr, shirt, png, lpi) {
+  let sc
+  if (m.src === 'foto' && m.photo) {
+    const iw = m.photo.w
+    const ih = m.photo.h
+    const f = Math.min(1, EXPORT_PHOTO_MAX / Math.max(iw, ih))
+    sc = photoScene(m.photo.img, Math.max(1, Math.round(iw * f)), Math.max(1, Math.round(ih * f)), { fold: m.fold })
+  } else {
+    sc = kaosScene(EXPORT_KAOS, EXPORT_KAOS, { side: m.side, size: m.size, shirt, bg: m.bg, fold: m.fold })
+  }
+  const rect = rectOf(sc, m, pr)
+  const lay = printLayer(good.canvas, hexRgb8(good.shirt), rect.w, rect.h, periodOf(good.canvas, pr, lpi))
+  const out = new ImageData(sc.W, sc.H)
+  compose(sc, lay, rect, out.data, sc.kind === 'foto' ? photoRef(sc, rect) : undefined)
+  const c = document.createElement('canvas')
+  c.width = sc.W
+  c.height = sc.H
+  c.getContext('2d').putImageData(out, 0, 0)
+  const blob = await new Promise((ok) => c.toBlob(ok, png ? 'image/png' : 'image/jpeg', 0.92))
+  c.width = c.height = 0
+  if (!blob) throw new Error(L('Gambar mockup tidak bisa dibuat (memori kurang?).', 'The mockup image could not be made (out of memory?).'))
+  return blob
+}
+
+export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMock, onShirt, name, flash, setErr }) {
+  const wrap = useRef(null)
+  const cv = useRef(null)
+  const [box, setBox] = useState(null) // {cw, ch, dpr}: the view in css px
+  const [good, setGood] = useState(null) // {canvas, shirt}: the last complete print
+  const [saving, setSaving] = useState(false)
+  const [hover, setHover] = useState(false)
+  const [info, setInfo] = useState(null) // what the chip says (the place while dragging)
+  const [cloth, setCloth] = useState(null) // the photo's cloth colour under the print
+  const live = useRef(null) // the place while dragging: {at} | {pp}
+  const gest = useRef(null)
+  const pts = useRef(new Map())
+  const C = useRef({}) // caches: scene, print layer, photo reference, frame buffer
+  const raf = useRef(0)
+  const st = useRef({})
+  st.current = { mock, shirt, good, res, box, hover, lpi }
+
+  // a render in progress keeps the last complete print on the shirt; a print is tagged
+  // with the shirt colour it was made for when it arrives (not when the colour changes)
+  useEffect(() => {
+    if (!print) setGood(null)
+    else if (!busy) setGood((g) => (g && g.canvas === print ? g : { canvas: print, shirt }))
+  }, [print, busy])
+
+  useEffect(() => {
+    const el = wrap.current
+    if (!el) return undefined
+    const ro = new ResizeObserver(() => {
+      const r = el.getBoundingClientRect()
+      setBox({ cw: Math.max(1, Math.round(r.width)), ch: Math.max(1, Math.round(r.height)), dpr: window.devicePixelRatio || 1 })
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const pr = res && res.width_cm > 0 ? { w: res.width_cm, h: res.height_cm } : null
+  const kaos = mock.src !== 'foto' || !mock.photo
+
+  // ---------------------------------------------------------------- drawing
+  const draw = () => {
+    raf.current = 0
+    const { mock: m0, shirt: sh, good: gd, res: rs, box: bx, hover: hv, lpi: lp } = st.current
+    const c = cv.current
+    if (!c || !bx) return
+    const m = live.current ? { ...m0, ...live.current } : m0
+    const scale = Math.min(bx.dpr, Math.sqrt(MAX_VIEW_PX / (bx.cw * bx.ch)))
+    const W = Math.max(1, Math.round(bx.cw * scale))
+    const H = Math.max(1, Math.round(bx.ch * scale))
+    if (c.width !== W || c.height !== H) {
+      c.width = W
+      c.height = H
+    }
+    c.style.width = `${bx.cw}px`
+    c.style.height = `${bx.ch}px`
+    const K = C.current
+    const foto = m.src === 'foto' && m.photo
+    const sk = foto ? `foto|${W}x${H}|${m.photo.id}|${m.fold}` : `kaos|${W}x${H}|${m.side}|${m.size}|${sh}|${m.bg}|${m.fold}`
+    if (K.sk !== sk) {
+      K.sc = foto ? photoScene(m.photo.img, W, H, { fold: m.fold }) : kaosScene(W, H, { side: m.side, size: m.size, shirt: sh, bg: m.bg, fold: m.fold })
+      K.sk = sk
+      K.refKey = null
+    }
+    const sc = K.sc
+    const p = rs && rs.width_cm > 0 ? { w: rs.width_cm, h: rs.height_cm } : null
+    let rect = null
+    let lay = null
+    if (gd && p) {
+      rect = rectOf(sc, m, p)
+      const per = periodOf(gd.canvas, p, lp)
+      const lk = `${idOf(gd.canvas)}|${gd.shirt}|${Math.round(rect.w)}x${Math.round(rect.h)}|${per.toFixed(3)}`
+      // while a finger / the mouse is sizing it, the last layer is stretched; exact again after
+      if (K.lk !== lk && !(gest.current && K.lay && K.layCanvas === gd.canvas)) {
+        K.lay = printLayer(gd.canvas, hexRgb8(gd.shirt), rect.w, rect.h, per)
+        K.lk = lk
+        K.layCanvas = gd.canvas
+      }
+      lay = K.lay
+      if (sc.kind === 'foto') {
+        const rk = `${sk}|${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.w)}`
+        if (K.refKey !== rk && !gest.current) {
+          K.ref = photoRef(sc, rect)
+          K.refKey = rk
+          const col = photoColour(sc, rect)
+          setCloth(col)
+        }
+      }
+    }
+    if (!K.out || K.out.width !== W || K.out.height !== H) K.out = new ImageData(W, H)
+    compose(sc, lay, rect || { x: 0, y: 0, w: 0, h: 0 }, K.out.data, K.ref)
+    const ctx = c.getContext('2d')
+    ctx.putImageData(K.out, 0, 0)
+    K.rect = rect
+    // guides (on screen only): the print's box, the middle of the shirt, the size handle
+    if (rect) {
+      const accent = getComputedStyle(c).getPropertyValue('--accent').trim() || '#e5484d'
+      const u = scale
+      const g = gest.current
+      if (hv || g) {
+        ctx.save()
+        ctx.setLineDash([5 * u, 4 * u])
+        ctx.lineWidth = 1.2 * u
+        ctx.strokeStyle = accent
+        ctx.strokeRect(Math.round(rect.x) + 0.5, Math.round(rect.y) + 0.5, Math.round(rect.w), Math.round(rect.h))
+        if (sc.kind === 'kaos' && g && Math.abs(rect.pos.x) < 1e-6) {
+          ctx.globalAlpha = 0.8
+          ctx.beginPath()
+          ctx.moveTo(Math.round(sc.m.ox) + 0.5, sc.m.oy + sc.S.fd * 0.3 * sc.m.k)
+          ctx.lineTo(Math.round(sc.m.ox) + 0.5, sc.m.oy + sc.S.Lb * sc.m.k)
+          ctx.stroke()
+        }
+        ctx.restore()
+      }
+      if (sc.kind === 'foto') {
+        ctx.save()
+        ctx.fillStyle = '#fff'
+        ctx.strokeStyle = accent
+        ctx.lineWidth = 2 * u
+        ctx.beginPath()
+        ctx.arc(rect.x + rect.w, rect.y + rect.h, 7 * u, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+        ctx.restore()
+      }
+      setInfo(sc.kind === 'kaos' ? { x: rect.pos.x, y: rect.pos.y - (m.side === 'depan' ? sc.S.fd : sc.S.bd), W: sc.S.W } : { w: m.pp.w })
+    } else setInfo(null)
+  }
+  const redraw = () => {
+    if (!raf.current) raf.current = requestAnimationFrame(draw)
+  }
+  useEffect(redraw, [mock, shirt, good, res, box, hover, lpi])
+  useEffect(() => () => cancelAnimationFrame(raf.current), [])
+
+  // ---------------------------------------------------------------- moving / sizing the print
+  const at = (e) => {
+    const r = cv.current.getBoundingClientRect()
+    const s = cv.current.width / r.width
+    return [(e.clientX - r.left) * s, (e.clientY - r.top) * s]
+  }
+  const inRect = ([x, y], r, pad = 0) => r && x >= r.x - pad && x <= r.x + r.w + pad && y >= r.y - pad && y <= r.y + r.h + pad
+  const place = () => {
+    const m = st.current.mock
+    const sc = C.current.sc
+    if (m.src === 'foto' && m.photo) return { pp: { ...m.pp } }
+    const r = C.current.rect
+    return { at: { ...m.at, [m.side]: { x: r ? r.pos.x : 0, y: r ? r.pos.y : (sc?.S.fd || 9.5) + 7 } } }
+  }
+  const commit = () => {
+    if (live.current) {
+      const l = live.current
+      live.current = null
+      setMock((mk) => ({ ...mk, ...l }))
+    }
+    redraw()
+  }
+  const down = (e) => {
+    if (!C.current.rect || e.button > 0) return
+    const p = at(e)
+    pts.current.set(e.pointerId, p)
+    try {
+      wrap.current.setPointerCapture(e.pointerId)
+    } catch (_) {}
+    const sc = C.current.sc
+    const r = C.current.rect
+    const foto = sc?.kind === 'foto'
+    if (pts.current.size === 2 && foto) {
+      const [a, b] = [...pts.current.values()]
+      gest.current = { kind: 'pinch', d0: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, start: place().pp }
+      return
+    }
+    if (pts.current.size > 1) return
+    const u = cv.current.width / cv.current.getBoundingClientRect().width
+    const onHandle = foto && Math.hypot(p[0] - (r.x + r.w), p[1] - (r.y + r.h)) < 14 * u
+    gest.current = { kind: onHandle ? 'size' : 'move', p0: p, start: place() }
+    e.preventDefault()
+  }
+  const move = (e) => {
+    const p = at(e)
+    const g = gest.current
+    if (!g) {
+      if (e.pointerType === 'mouse') {
+        const h = inRect(p, C.current.rect, 4)
+        if (h !== st.current.hover) setHover(h)
+      }
+      return
+    }
+    if (!pts.current.has(e.pointerId)) return
+    pts.current.set(e.pointerId, p)
+    const sc = C.current.sc
+    if (g.kind === 'pinch') {
+      const [a, b] = [...pts.current.values()]
+      const d = Math.hypot(a[0] - b[0], a[1] - b[1])
+      live.current = { pp: { ...g.start, w: Math.min(1.5, Math.max(0.03, (g.start.w * d) / g.d0)) } }
+    } else if (sc.kind === 'foto') {
+      const dx = (p[0] - g.p0[0]) / sc.img.dw
+      const dy = (p[1] - g.p0[1]) / sc.img.dh
+      const s = g.start.pp
+      live.current = g.kind === 'size' ? { pp: { ...s, w: Math.min(1.5, Math.max(0.03, s.w + 2 * dx)) } } : { pp: { ...s, cx: s.cx + dx, top: s.top + dy } }
+    } else {
+      const side = st.current.mock.side
+      const s = g.start.at[side]
+      let x = s.x + (p[0] - g.p0[0]) / sc.m.k
+      const y = s.y + (p[1] - g.p0[1]) / sc.m.k
+      if (Math.abs(x) < SNAP_CM) x = 0
+      live.current = { at: { ...g.start.at, [side]: { x, y } } }
+    }
+    redraw()
+  }
+  const up = (e) => {
+    pts.current.delete(e.pointerId)
+    if (!gest.current) return
+    if (gest.current.kind === 'pinch' && pts.current.size === 1) {
+      // one finger stays: it moves on from here
+      const p = [...pts.current.values()][0]
+      const pp = live.current?.pp || st.current.mock.pp
+      commit()
+      gest.current = { kind: 'move', p0: p, start: { pp: { ...pp } } }
+      return
+    }
+    if (pts.current.size === 0) {
+      gest.current = null
+      commit()
+    }
+  }
+  const wheel = (e) => {
+    const m = st.current.mock
+    if (!(m.src === 'foto' && m.photo) || !C.current.rect) return
+    e.preventDefault()
+    const f = Math.exp(-e.deltaY * 0.0015)
+    setMock((mk) => ({ ...mk, pp: { ...mk.pp, w: Math.min(1.5, Math.max(0.03, mk.pp.w * f)) } }))
+  }
+  useEffect(() => {
+    const el = wrap.current
+    if (!el) return undefined
+    el.addEventListener('wheel', wheel, { passive: false })
+    return () => el.removeEventListener('wheel', wheel)
+  }, [])
+
+  // ---------------------------------------------------------------- photo, save
+  const pickPhoto = () => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = 'image/*'
+    input.style.display = 'none'
+    input.addEventListener('cancel', () => input.remove())
+    input.addEventListener('change', () => {
+      const f = input.files?.[0]
+      input.remove()
+      if (!f) return
+      loadPhoto(f).then((ph) => {
+        if (!ph) return setErr(L('Foto ini tidak bisa dibuka. Pakai JPG atau PNG.', 'This photo cannot be opened. Use a JPG or PNG.'))
+        setMock((mk) => {
+          if (mk.photo?.url) URL.revokeObjectURL(mk.photo.url)
+          return { ...mk, src: 'foto', photo: { ...ph, name: f.name, id: ++photoSeq } }
+        })
+      })
+    })
+    document.body.appendChild(input)
+    input.click()
+  }
+  const setSrc = (v) => {
+    if (v === 'foto' && !mock.photo) pickPhoto()
+    else setMock((mk) => ({ ...mk, src: v }))
+  }
+  const png = mock.format === 'png' || (kaos && mock.bg === 'transparan')
+  const saveIt = async () => {
+    if (!good || !pr) return
+    const ext = png ? 'png' : 'jpg'
+    const base = String(name || 'desain').replace(/\.[^.]+$/, '')
+    const tag = kaos ? (mock.side === 'depan' ? L('depan', 'front') : L('belakang', 'back')) : L('foto', 'photo')
+    const p = await save({ defaultPath: `${base}_mockup_${tag}.${ext}`, filters: [{ name: ext.toUpperCase(), extensions: png ? ['png'] : ['jpg', 'jpeg'] }] })
+    if (!p) return
+    setSaving(true)
+    try {
+      await new Promise((r) => setTimeout(r, 40)) // the button shows "saving" first
+      const blob = await renderFile(mock, good, pr, shirt, png, lpi)
+      const out = WEB ? await invoke('save_image', { path: p, blob }) : await invoke('save_image', { path: p, b64: await blobB64(blob) })
+      flash(L(`Mockup tersimpan: ${out || p}`, `Mockup saved: ${out || p}`))
+    } catch (e) {
+      setErr(String(e?.message || e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // ---------------------------------------------------------------- the bar
+  const side = mock.side
+  const places = PLACES[side]
+  const cur = mock.at[side]
+  const shape = kaosShape(mock.size)
+  const clothHex = cloth ? clothShirt(cloth) : null
+  const shirtLab = lab(hexRgb8(shirt))
+  const clothOff = !kaos && cloth && good && Math.hypot(...lab(hexRgb8(clothHex)).map((v, i) => v - shirtLab[i])) > 14
+  const wide = kaos && pr && pr.w > shape.W - 4
+  return (
+    <div className="mockstudio">
+      <div className="toolbar sub mockbar">
+        <Icon name="shirt" />
+        <Seg value={kaos ? 'kaos' : 'foto'} onChange={setSrc} options={[['kaos', L('Kaos', 'Shirt')], ['foto', L('Foto sendiri', 'Own photo')]]} />
+        {kaos ? (
+          <>
+            <Seg value={side} onChange={(v) => setMock((mk) => ({ ...mk, side: v }))} options={[['depan', L('Depan', 'Front')], ['belakang', L('Belakang', 'Back')]]} />
+            <select className="mocksz" value={mock.size} title={L('Ukuran kaos (lebar dada × panjang badan)', 'Shirt size (chest width × body length)')} onChange={(e) => setMock((mk) => ({ ...mk, size: e.target.value }))}>
+              {KAOS_SIZES.map(([n, w, l]) => <option key={n} value={n}>{n} · {w}×{l} cm</option>)}
+            </select>
+            <select value={cur?.id || ''} title={L('Posisi cetakan; geser di gambar untuk posisi lain', 'Where the print goes; drag it on the picture for another place')}
+              onChange={(e) => setMock((mk) => ({ ...mk, at: { ...mk.at, [side]: { id: e.target.value } } }))}>
+              {places.map(([id, , , idn, en]) => <option key={id} value={id}>{L(idn, en)}</option>)}
+              {!cur?.id && <option value="">{L('Digeser sendiri', 'Moved by hand')}</option>}
+            </select>
+            <span className="swatches" role="group" aria-label={L('Warna kaos', 'Shirt colour')}>
+              {SWATCHES.map(([h, idn, en]) => (
+                <button key={h} type="button" className={h === shirt.toLowerCase() ? 'sw on' : 'sw'} style={{ background: h }} title={L(`Kaos ${idn.toLowerCase()} (hasil cetak dibuat ulang)`, `${en} shirt (the print is made again)`)} onClick={() => onShirt(h)} />
+              ))}
+            </span>
+          </>
+        ) : (
+          <>
+            <button className="btn" type="button" onClick={pickPhoto}><Icon name="image" /><span>{L('Ganti foto…', 'Other photo…')}</span></button>
+            <span className="small">{L('Ukuran', 'Size')}</span>
+            <input type="range" className="mocksize" min="3" max="120" value={Math.round(mock.pp.w * 100)}
+              onChange={(e) => setMock((mk) => ({ ...mk, pp: { ...mk.pp, w: Number(e.target.value) / 100 } }))} />
+            {clothOff && (
+              <button className="btn" type="button" onClick={() => onShirt(clothHex)}
+                title={L('Hasil cetak dibuat untuk warna kaos di pengaturan; kaos di foto berwarna lain. Klik untuk membuat hasil cetak untuk warna kaos di foto.', 'The print is made for the shirt colour in the settings; the shirt in the photo has another colour. Click to make the print for the colour in the photo.')}>
+                <span className="sw" style={{ background: clothHex }} /><span>{L('Pakai warna kaos di foto', 'Use the photo’s shirt colour')}</span>
+              </button>
+            )}
+          </>
+        )}
+        <Menu icon="eye" title={L('Tampilan mockup', 'Mockup look')} align="right">
+          <p className="menuhead">{L('Lipatan kain', 'Cloth folds')} · {Math.round(mock.fold * 100)} %</p>
+          <div className="menuseg">
+            <input type="range" min="0" max="100" value={Math.round(mock.fold * 100)} style={{ width: '100%' }}
+              onChange={(e) => setMock((mk) => ({ ...mk, fold: Number(e.target.value) / 100 }))} />
+          </div>
+          {kaos && (<>
+            <p className="menuhead">{L('Latar', 'Background')}</p>
+            <div className="menuseg">
+              <Seg value={mock.bg} onChange={(v) => setMock((mk) => ({ ...mk, bg: v }))} options={[['terang', L('Abu-abu', 'Grey')], ['putih', L('Putih', 'White')], ['gelap', L('Gelap', 'Dark')], ['transparan', L('Transparan', 'None')]]} />
+            </div>
+          </>)}
+          <p className="menuhead">{L('Simpan sebagai', 'Save as')}</p>
+          <div className="menuseg">
+            <Seg value={png ? 'png' : 'jpg'} onChange={(v) => setMock((mk) => ({ ...mk, format: v, bg: v === 'jpg' && mk.bg === 'transparan' ? 'terang' : mk.bg }))} options={[['jpg', 'JPG'], ['png', 'PNG']]} />
+          </div>
+          <p className="menunote wrap">{kaos
+            ? L(`Kaos ${EXPORT_KAOS} × ${EXPORT_KAOS} px. Titik halftone dicampur seperti dilihat mata, jadi warna di mockup tidak turun.`, `Shirt ${EXPORT_KAOS} × ${EXPORT_KAOS} px. Halftone dots are mixed as the eye mixes them, so the colours in the mockup do not drop.`)
+            : L('Ukuran foto aslinya (paling besar 3600 px). Lipatan dan bayangan diambil dari foto.', 'The photo’s own size (at most 3600 px). Folds and shading come from the photo.')}</p>
+        </Menu>
+        <Help text={kaos
+          ? L('Mockup memakai hasil cetak yang sebenarnya, dalam ukuran cm aslinya di kaos ukuran yang dipilih. Geser cetakan di gambar (dekat garis tengah otomatis menempel ke tengah). Ganti warna kaos = hasil cetak dibuat ulang untuk warna itu.', 'The mockup uses the actual print, at its real size in cm on the chosen shirt size. Drag the print on the picture (near the middle it snaps to the centre). Another shirt colour = the print is made again for that colour.')
+          : L('Foto kaos polos milik Anda (tampak depan, rata). Geser cetakan; ubah ukurannya dengan titik di sudut, cubit dua jari, atau roda mouse. Lipatan dan bayangan kain di foto ikut ke cetakan.', 'Your own photo of a blank shirt (front, flat). Drag the print; size it with the corner dot, two fingers, or the mouse wheel. The folds and shading of the cloth in the photo carry over to the print.')} />
+        <span className="grow" />
+        <button className="btn primary" type="button" disabled={!good || !pr || saving} onClick={saveIt}>
+          <Icon name="download" /><span>{saving ? L('Menyimpan…', 'Saving…') : L('Simpan mockup', 'Save mockup')}</span>
+        </button>
+      </div>
+      <div className={`viewer canvas mockview${hover ? ' over' : ''}`} ref={wrap} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
+        onPointerLeave={(e) => e.pointerType === 'mouse' && !gest.current && hover && setHover(false)}>
+        <canvas ref={cv} />
+        {good && pr && info && (
+          <span className="mockinfo">
+            {fmt(pr.w)} × {fmt(pr.h)} cm
+            {kaos ? (
+              <><span className="wideonly"> · {L('kaos', 'shirt')} {mock.size} ({L('lebar', 'width')} {info.W} cm)</span> · {Math.abs(info.x) < 0.05 ? L('tengah', 'centred') : `${fmt(Math.abs(info.x))} cm ${L('dari tengah', 'off centre')}`} · {fmt(info.y)} cm {L('di bawah kerah', 'below the collar')}</>
+            ) : (
+              <> · {L('foto sendiri: ukuran diatur manual', 'own photo: size set by hand')}</>
+            )}
+            {wide && <b className="warnc"> · {L('lebih lebar dari kaos', 'wider than the shirt')}</b>}
+          </span>
+        )}
+        {busy && <span className="mockbusy">{L('Hasil cetak dibuat…', 'Making the print…')}</span>}
+        {!good && !busy && (
+          <span className="mockempty">{L('Buka desain dulu: mockup memakai hasil cetaknya.', 'Open a design first: the mockup uses its print.')}</span>
+        )}
+      </div>
+    </div>
+  )
+}

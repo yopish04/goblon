@@ -288,8 +288,7 @@ fn write_atomic(dest: Dest, f: impl FnOnce(&mut Counter<&mut dyn Write>) -> Resu
         let mut w = Counter { inner: &mut buf as &mut dyn Write, n: 0 };
         f(&mut w)?;
         w.inner.flush()?;
-        drop(w);
-        drop(buf);
+        drop(buf); // closes the file before the rename (w only borrowed it)
         std::fs::rename(&part, path).with_context(|| format!("cannot write {}", path.display()))
     })();
     if r.is_err() {

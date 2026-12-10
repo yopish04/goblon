@@ -212,6 +212,23 @@ input[type=text]:focus, input:not([type]):focus, input[type=number]:focus, selec
 .viewer { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .viewer.canvas { background: var(--stage); touch-action: none; } /* fingers zoom / pan the image, not the page */
 .viewer.canvas canvas { position: absolute; left: 0; top: 0; display: block; }
+/* mockup studio (MockupStudio.jsx) */
+.mockstudio { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.mockbar select { max-width: 150px; }
+.mockbar select.mocksz { max-width: 118px; }
+.mockbar .menu > .tb { border-color: var(--line); background: var(--btn); padding: 4px 8px; }
+.mockbar .mocksize { width: 140px; }
+.mockview { cursor: grab; }
+.mockview.over { cursor: move; }
+.mockview:active { cursor: grabbing; }
+.swatches { display: inline-flex; gap: 4px; align-items: center; }
+.sw { display: inline-block; width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 1px solid var(--line-hover); box-shadow: inset 0 0 0 1px rgba(255,255,255,.15); cursor: pointer; flex: none; }
+button.sw:hover { transform: scale(1.08); }
+.sw.on { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+.mockinfo { position: absolute; left: 10px; bottom: 10px; max-width: calc(100% - 20px); padding: 4px 9px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: var(--shadow-1); pointer-events: none; }
+.mockinfo .warnc { color: var(--warn, #b45309); font-weight: 600; }
+.mockbusy { position: absolute; right: 10px; top: 10px; padding: 4px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text); font-size: 12px; pointer-events: none; }
+.mockempty { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 80%; padding: 8px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); text-align: center; pointer-events: none; }
 .statusbar { display: flex; gap: 12px; align-items: center; padding: 4px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12px; min-height: 28px; }
 .statusbar .grow { flex: 1; }
 .sbtn { display: inline-flex; align-items: center; gap: 6px; margin-right: -6px; padding: 2px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; }
@@ -580,6 +597,9 @@ input.tiny { width: 54px; flex: none; }
   .toolbar.sub > * { flex: none; }
   .toolbar .brushsize { width: 110px; }
   .statusbar { min-height: 24px; padding: 2px 10px; gap: 8px; font-size: 11px; }
+  .mockinfo { left: 6px; bottom: 6px; font-size: 11px; padding: 3px 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mockinfo .wideonly { display: none; }
+  .mockbar select { max-width: 140px; }
   .statusbar .mono, .statusbar .sbtn { display: none; }
 
   .sidetabs button { padding: 6px 0 5px; font-size: 10.5px; }

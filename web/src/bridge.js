@@ -39,7 +39,7 @@ export function addFile(f) {
 /** the file name a save dialog "path" stands for (shims/dialog.js: dl:<name>) */
 const nameOf = (path) => String(path || '').replace(/^dl:/, '').split(/[\\/]/).pop() || 'studiozea'
 
-const MIME = { png: 'image/png', zip: 'application/zip', pdf: 'application/pdf', psd: 'image/vnd.adobe.photoshop', txt: 'text/plain' }
+const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', zip: 'application/zip', pdf: 'application/pdf', psd: 'image/vnd.adobe.photoshop', txt: 'text/plain' }
 
 /** save `data` (ArrayBuffer) as a download named `name` */
 function download(data, name) {
@@ -80,7 +80,7 @@ function offer(data, name) {
     if (!dl) throw cannotSave()
     for (let tries = 0; ; tries++) {
       try {
-        await dl.save({ filename: name, data: new Blob([data]) })
+        await dl.save({ filename: name, data: new Blob([data], { type: MIME[name.split('.').pop().toLowerCase()] || 'application/octet-stream' }) })
         return true
       } catch (e) {
         const code = e?.code
@@ -270,6 +270,12 @@ export async function invoke(cmd, args = {}) {
       for (const f of out) if (await offer(f.data, f.name)) saved.push(f.name)
       if (!saved.length) throw notSaved()
       return saved
+    }
+    case 'save_image': {
+      // a picture made in the page (the mockup): {path: dl:<name>, blob}
+      const name = nameOf(args.path)
+      if (!(await offer(await args.blob.arrayBuffer(), name))) throw notSaved()
+      return name
     }
     case 'test_sheet': {
       const name = nameOf(args.path)

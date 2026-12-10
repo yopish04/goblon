@@ -11,6 +11,7 @@ import CanvasViewer from './CanvasViewer.jsx'
 import { Help, Menu, NumField, Row, Seg, Slider, fmt, unpack } from './ui.jsx'
 import Icon from './icons.jsx'
 import GangSheet from './GangSheet.jsx'
+import MockupStudio, { MOCK_DEFAULTS } from './MockupStudio.jsx'
 import { UpdateBar, useUpdater } from './Updater.jsx'
 import { THEMES, applyTheme, onSystemTheme } from './theme.js'
 import { L, LANGS, getLang, setLang } from './i18n.js'
@@ -109,7 +110,8 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [toast, setToast] = useState('')
-  const [mode, setMode] = useState('hasil') // asli | latar | hasil | split
+  const [mode, setMode] = useState('hasil') // asli | latar | hasil | split | mockup
+  const [mock, setMock] = useState(MOCK_DEFAULTS) // the mockup studio (MockupStudio.jsx)
   const [backdrop, setBackdrop] = useState('shirt') // grid = transparent (checkerboard) | shirt
   const [cropping, setCropping] = useState(false)
   // eraser tool: size = brush diameter in source image pixels
@@ -913,6 +915,17 @@ export default function App() {
     setBrushOn(true)
   }
   const toggleBrush = () => pickBrush(false)
+  // a brush works on the print / the original, not on the mockup
+  useEffect(() => {
+    if (brushOn && mode === 'mockup') setMode('hasil')
+  }, [brushOn])
+  // a shirt colour picked in the mockup studio (the print is made again for it)
+  const setShirtHex = (h) => {
+    const v = String(h).toLowerCase()
+    if (v === '#000000') set({ shirtType: 'hitam' })
+    else if (v === '#ffffff') set({ shirtType: 'putih' })
+    else set({ shirtType: 'warna', shirtColor: v })
+  }
   const eraserOn = brushOn && toolOf(brush.mode) === 'erase'
   const textBrushOn = brushOn && textTool
   const textStrokes = s.erase.filter((st) => isTextMode(st.mode)).length
@@ -1312,7 +1325,12 @@ export default function App() {
   const stage = (
     <main className="stage">
       <div className="toolbar">
-        <Seg value={mode} onChange={(m) => { setCropping(false); setMode(m) }} options={[['asli', L('Asli', 'Original')], ['latar', L('Tanpa latar', 'No BG')], ['hasil', sablon ? L('Hasil cetak', 'Print') : L('Hasil', 'Result')], ['split', 'Split']]} />
+        <Seg value={mode} onChange={(m) => {
+          setCropping(false)
+          setMode(m)
+          // on a phone the mockup gets the whole screen; the panel comes back with a tab
+          if (m === 'mockup' && window.matchMedia?.('(max-width: 700px)').matches) setSheetOpen(false)
+        }} options={[['asli', L('Asli', 'Original')], ['latar', L('Tanpa latar', 'No BG')], ['hasil', sablon ? L('Hasil cetak', 'Print') : L('Hasil', 'Result')], ['split', 'Split'], ['mockup', 'Mockup']]} />
         {sablon && res?.sablon && (mode === 'hasil' || mode === 'split') && (
           <select className="filmpick" value={filmView ?? ''} title={L('Lihat simulasi hasil cetak, atau satu film (hitam = tinta)', 'Show the simulated print, or one film (black = ink)')}
             onChange={(e) => setFilmView(e.target.value === '' ? null : Number(e.target.value))}>
@@ -1334,29 +1352,31 @@ export default function App() {
             <button className="btn" onClick={() => viewer.current?.cancelCrop()} type="button">{L('Batal (Esc)', 'Cancel (Esc)')}</button>
           </>
         )}
-        {img && !cropping && (
+        {img && !cropping && mode !== 'mockup' && (
           <button className={eraserOn ? 'btn on' : 'btn'} type="button" onClick={toggleBrush}
             title={L('Penghapus: hapus bagian gambar dengan kuas (E). [ dan ] = ukuran kuas.', 'Eraser: brush away parts of the image (E). [ and ] = brush size.')}>
             <Icon name="eraser" /><span>{L('Penghapus', 'Eraser')}</span>
           </button>
         )}
-        {img && !cropping && textBrushes && (
+        {img && !cropping && textBrushes && mode !== 'mockup' && (
           <button className={textBrushOn ? 'btn on' : 'btn'} type="button" onClick={() => pickBrush(true)}
             title={L('Kuas teks (Lindungi teks): tandai bagian yang dicetak sebagai teks, atau bukan teks. Area teks diberi arsir biru.', 'Text brush (Protect text): mark what prints as text, or not text. Text areas are hatched blue.')}>
             <Icon name="type" /><span>{L('Kuas teks', 'Text brush')}</span>
           </button>
         )}
         <span className="grow" />
-        <Seg value={backdrop} onChange={setBackdrop} options={[['shirt', L('Warna kaos', 'Shirt')], ['grid', L('Transparan', 'Transparent')]]} />
-        <div className="zoombox">
-          <button className="btn icon zoomstep" type="button" title={L('Perkecil (Ctrl -)', 'Zoom out (Ctrl -)')} onClick={() => viewer.current?.zoomOut()}><Icon name="zoomout" /></button>
-          <span className="mono zoomv">{(view.zoom * 100).toFixed(view.zoom < 0.1 ? 1 : 0)}%</span>
-          <button className="btn icon zoomstep" type="button" title={L('Perbesar (Ctrl +)', 'Zoom in (Ctrl +)')} onClick={() => viewer.current?.zoomIn()}><Icon name="zoomin" /></button>
-          <button className="btn icon" type="button" title={L('Pas layar (Ctrl 0)', 'Fit (Ctrl 0)')} onClick={() => viewer.current?.fit()}><Icon name="fit" /></button>
-          <button className="btn zoom100" type="button" title={L('Ukuran cetak 1:1 (Ctrl 1)', 'Print size 1:1 (Ctrl 1)')} onClick={() => viewer.current?.actual()}>100%</button>
-        </div>
+        {mode !== 'mockup' && (<>
+          <Seg value={backdrop} onChange={setBackdrop} options={[['shirt', L('Warna kaos', 'Shirt')], ['grid', L('Transparan', 'Transparent')]]} />
+          <div className="zoombox">
+            <button className="btn icon zoomstep" type="button" title={L('Perkecil (Ctrl -)', 'Zoom out (Ctrl -)')} onClick={() => viewer.current?.zoomOut()}><Icon name="zoomout" /></button>
+            <span className="mono zoomv">{(view.zoom * 100).toFixed(view.zoom < 0.1 ? 1 : 0)}%</span>
+            <button className="btn icon zoomstep" type="button" title={L('Perbesar (Ctrl +)', 'Zoom in (Ctrl +)')} onClick={() => viewer.current?.zoomIn()}><Icon name="zoomin" /></button>
+            <button className="btn icon" type="button" title={L('Pas layar (Ctrl 0)', 'Fit (Ctrl 0)')} onClick={() => viewer.current?.fit()}><Icon name="fit" /></button>
+            <button className="btn zoom100" type="button" title={L('Ukuran cetak 1:1 (Ctrl 1)', 'Print size 1:1 (Ctrl 1)')} onClick={() => viewer.current?.actual()}>100%</button>
+          </div>
+        </>)}
       </div>
-      {brushView && (
+      {brushView && mode !== 'mockup' && (
         <div className="toolbar sub">
           <Icon name={textTool ? 'type' : spotTool ? 'layers' : 'eraser'} />
           <Seg value={brush.mode} onChange={(m) => setBrush((b) => ({ ...b, mode: m }))}
@@ -1392,22 +1412,28 @@ export default function App() {
           <button className="btn" type="button" onClick={() => setBrushOn(false)}>{L('Selesai (Esc)', 'Done (Esc)')}</button>
         </div>
       )}
-      <Viewer img={img} res={res} mode={mode} ov={sablon ? { ...ov, result: ov[sepKind] } : ov} vgen={sablon && res ? `${res.gen}/${sepKind}` : undefined}
-        backdrop={sablon && filmView != null && mode !== 'asli' ? '#ffffff' : backdrop === 'grid' ? 'grid' : shirtCss(s)} fetchTile={sablon ? fetchSep : fetchTile} fetchOrig={fetchOrig}
-        cropping={cropping && mode === 'asli'} crop={s.crop} setCrop={(c) => set({ crop: c })} onCropExit={() => setCropping(false)} viewer={viewer} onView={setView}
-        brush={brushView} strokes={s.erase} hatch={hatch} empty={(
-          <div className="emptycard">
-            <span className="emptyico"><Icon name="image" size={26} /></span>
-            <h2>{sablon ? L('Buka desain untuk dipisah jadi film', 'Open a design to separate into films') : L('Buka desain untuk dicetak DTF', 'Open a design to print with DTF')}</h2>
-            <p>{L('PNG, JPG, WebP, TIFF · desain dengan background hitam, putih, warna rata, atau transparan.', 'PNG, JPG, WebP, TIFF · designs on black, white, flat colour or transparent backgrounds.')}</p>
-            <div className="emptyacts">
-              <button className="btn primary" type="button" onClick={pick}><Icon name="image" /><span>{L('Buka gambar…', 'Open image…')}</span></button>
-              <button className="btn" type="button" onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span></button>
+      {mode === 'mockup' ? (
+        <MockupStudio print={sablon ? ov[filmView != null ? 'sep' : sepKind] : ov.result} res={res} shirt={shirtCss(s)} busy={!!busyAll} mock={mock} setMock={setMock}
+          lpi={Number(sablon ? s.sepLpi : res?.screen?.lpi || s.lpi) || 0}
+          onShirt={setShirtHex} name={img?.name} flash={flash} setErr={setErr} />
+      ) : (
+        <Viewer img={img} res={res} mode={mode} ov={sablon ? { ...ov, result: ov[sepKind] } : ov} vgen={sablon && res ? `${res.gen}/${sepKind}` : undefined}
+          backdrop={sablon && filmView != null && mode !== 'asli' ? '#ffffff' : backdrop === 'grid' ? 'grid' : shirtCss(s)} fetchTile={sablon ? fetchSep : fetchTile} fetchOrig={fetchOrig}
+          cropping={cropping && mode === 'asli'} crop={s.crop} setCrop={(c) => set({ crop: c })} onCropExit={() => setCropping(false)} viewer={viewer} onView={setView}
+          brush={brushView} strokes={s.erase} hatch={hatch} empty={(
+            <div className="emptycard">
+              <span className="emptyico"><Icon name="image" size={26} /></span>
+              <h2>{sablon ? L('Buka desain untuk dipisah jadi film', 'Open a design to separate into films') : L('Buka desain untuk dicetak DTF', 'Open a design to print with DTF')}</h2>
+              <p>{L('PNG, JPG, WebP, TIFF · desain dengan background hitam, putih, warna rata, atau transparan.', 'PNG, JPG, WebP, TIFF · designs on black, white, flat colour or transparent backgrounds.')}</p>
+              <div className="emptyacts">
+                <button className="btn primary" type="button" onClick={pick}><Icon name="image" /><span>{L('Buka gambar…', 'Open image…')}</span></button>
+                <button className="btn" type="button" onClick={pickProject}><Icon name="folder" /><span>{L('Buka proyek…', 'Open project…')}</span></button>
+              </div>
+              <p className="emptynote">{L('atau seret gambar / proyek ke sini · beberapa gambar sekaligus masuk ke Export banyak', 'or drop an image / project here · several images at once go to Batch export')}</p>
+              <RecentList items={recent.slice(0, 4)} thumbs={thumbs} onOpen={openRecent} onRemove={removeRecent} />
             </div>
-            <p className="emptynote">{L('atau seret gambar / proyek ke sini · beberapa gambar sekaligus masuk ke Export banyak', 'or drop an image / project here · several images at once go to Batch export')}</p>
-            <RecentList items={recent.slice(0, 4)} thumbs={thumbs} onOpen={openRecent} onRemove={removeRecent} />
-          </div>
-        )} />
+          )} />
+      )}
       <div className="statusbar">
         {busyAll ? (
           <span className="busy">
