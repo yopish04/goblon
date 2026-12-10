@@ -14,11 +14,13 @@
 # at every pixel, so the app can colour the shirt any colour and lay the print onto the
 # cloth at its real size, following the folds.
 import argparse
+import base64
 import json
 import math
 import os
 import sys
 import time
+import zlib
 
 import bpy
 import numpy as np
@@ -708,12 +710,11 @@ def maps():
     gu = np.round((Uf[np.ix_(gi, gi)] - UV0) * UV_Q).astype(np.int32)
     gv = np.round((Vf[np.ix_(gi, gi)] - UV0) * UV_Q).astype(np.int32)
     assert gu.min() >= 0 and gv.min() >= 0 and max(gu.max(), gv.max()) < 65536
-    # stored as differences along each row (small numbers that pack well), u rows then v
-    import zlib
+    # stored as differences along each row (small numbers that pack well), u rows then v,
+    # in the json file (as base64: web hosts serve json, not every binary file type)
     diff = lambda g: np.concatenate([g[:, :1], np.diff(g, axis=1)], 1).astype(np.int16)
     raw = np.concatenate([diff(gu).ravel(), diff(gv).ravel()]).tobytes()
-    with open(os.path.join(out, f'{tag}_uv.bin'), 'wb') as f:
-        f.write(zlib.compress(raw, 9))
+    uvz = zlib.compress(raw, 9)
     # how far the coarse grid is from the full one, in render px, where print can go
     py, px = np.nonzero(ok)
     gy, gx = py / ST, px / ST
@@ -723,10 +724,11 @@ def maps():
     pxcm = res / FRAME
     err = np.hypot(bil(gu) - U[ok], bil(gv) - V[ok]) * pxcm
     log('uv grid %dx%d, %d bytes; error px p50 %.3f p99 %.3f p99.9 %.3f max %.2f' % (
-        len(gi), len(gi), os.path.getsize(os.path.join(out, f'{tag}_uv.bin')), *np.percentile(err, [50, 99, 99.9]), err.max()))
+        len(gi), len(gi), len(uvz), *np.percentile(err, [50, 99, 99.9]), err.max()))
     meta = dict(side=A.side, res=res, frame=dict(x0=FRAME_X0, y0=FRAME_Y0, side=FRAME), shape=dict(W=W, Lb=LB),
                 shade=dict(max=dmax, enc='sqrt'), gloss=dict(max=gmax, enc='sqrt', veil=round(g0 / ref, 5)),
-                uv=dict(step=ST, n=len(gi), q=UV_Q, o=UV0, enc='zlib int16 row-diff, u then v'),
+                uv=dict(step=ST, n=len(gi), q=UV_Q, o=UV0, enc='base64 of zlib int16 row-diff, u then v',
+                        data=base64.b64encode(uvz).decode('ascii')),
                 ref=ref)
     with open(os.path.join(out, f'{tag}.json'), 'w') as f:
         json.dump(meta, f, indent=1)
