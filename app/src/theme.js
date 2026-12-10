@@ -3,8 +3,11 @@
 // sees the theme. The choice is kept in localStorage (read by index.html before the
 // first paint, so the window does not flash) and in the app config.
 
+import { WEB } from './platform.js'
+
+// in a browser the automatic theme follows the phone's or computer's own setting
 export const THEMES = [
-  ['otomatis', 'Ikuti Windows', 'Follow Windows'],
+  ['otomatis', WEB ? 'Ikuti sistem' : 'Ikuti Windows', WEB ? 'Follow system' : 'Follow Windows'],
   ['terang', 'Terang', 'Light'],
   ['gelap', 'Gelap', 'Dark'],
 ]

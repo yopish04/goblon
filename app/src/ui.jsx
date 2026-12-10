@@ -26,12 +26,46 @@ export function Card({ n, title, help, children }) {
   )
 }
 
-/** small (?) icon; the explanation shows when the mouse rests on it */
+/** small (?) icon; the explanation shows when the mouse rests on it, or on a tap / click
+ *  (a finger cannot rest), in a box kept inside the window */
 export function Help({ text }) {
+  const [at, setAt] = useState(null) // where the box goes (fixed, screen px) while it is open
+  const ref = useRef(null)
+  useEffect(() => {
+    if (!at) return undefined
+    const close = (e) => {
+      if (e.type === 'keydown' ? e.key === 'Escape' : !ref.current?.contains(e.target)) setAt(null)
+    }
+    const gone = () => setAt(null)
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', close)
+    window.addEventListener('resize', gone)
+    window.addEventListener('scroll', gone, true)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', close)
+      window.removeEventListener('resize', gone)
+      window.removeEventListener('scroll', gone, true)
+    }
+  }, [at])
   if (!text) return null
+  const toggle = (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (at) return setAt(null)
+    const r = ref.current.getBoundingClientRect()
+    // the box is fixed to the layout viewport (a phone zoomed out still has the page's width)
+    const vw = document.documentElement.clientWidth || window.innerWidth
+    const vh = document.documentElement.clientHeight || window.innerHeight
+    const width = Math.min(300, vw - 16)
+    const left = Math.max(8, Math.min(r.left - 12, vw - width - 8))
+    // below the icon, or above it near the bottom of the window
+    setAt(r.bottom + 180 < vh ? { left, width, top: r.bottom + 6 } : { left, width, bottom: vh - r.top + 6 })
+  }
   return (
-    <span className="help" title={text} aria-label={text}>
+    <span className={at ? 'help on' : 'help'} ref={ref} title={at ? undefined : text} aria-label={text} onClick={toggle}>
       <Icon name="help" size={13} />
+      {at && <span className="helppop" role="tooltip" style={at}>{text}</span>}
     </span>
   )
 }
@@ -51,7 +85,7 @@ export function Row({ label, children, hint, note }) {
   )
 }
 
-/** button with a drop-down list (closes on outside click / Esc) */
+/** button with a drop-down list (closes on a click / tap outside, Esc) */
 export function Menu({ icon, label, title, children, align = 'left' }) {
   const [open, setOpen] = useState(false)
   const ref = useRef(null)
@@ -60,10 +94,10 @@ export function Menu({ icon, label, title, children, align = 'left' }) {
     const close = (e) => {
       if (e.type === 'keydown' ? e.key === 'Escape' : !ref.current?.contains(e.target)) setOpen(false)
     }
-    window.addEventListener('mousedown', close)
+    window.addEventListener('pointerdown', close)
     window.addEventListener('keydown', close)
     return () => {
-      window.removeEventListener('mousedown', close)
+      window.removeEventListener('pointerdown', close)
       window.removeEventListener('keydown', close)
     }
   }, [open])

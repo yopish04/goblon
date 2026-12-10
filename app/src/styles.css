@@ -101,7 +101,7 @@ button { transition: background-color .12s, border-color .12s, color .12s, box-s
 /* thin scrollbars in the theme's colours */
 * { scrollbar-width: thin; scrollbar-color: var(--line-hover) transparent; }
 
-.shell { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; }
+.shell { display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); height: 100%; }
 .app { display: grid; grid-template-columns: 1fr 360px; height: 100%; min-height: 0; }
 .shell > .app { height: auto; }
 
@@ -210,7 +210,7 @@ input[type=text]:focus, input:not([type]):focus, input[type=number]:focus, selec
 .busy { color: var(--accent-text); }
 
 .viewer { position: relative; flex: 1; min-height: 0; overflow: hidden; }
-.viewer.canvas { background: var(--stage); }
+.viewer.canvas { background: var(--stage); touch-action: none; } /* fingers zoom / pan the image, not the page */
 .viewer.canvas canvas { position: absolute; left: 0; top: 0; display: block; }
 .statusbar { display: flex; gap: 12px; align-items: center; padding: 4px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12px; min-height: 28px; }
 .statusbar .grow { flex: 1; }
@@ -271,6 +271,10 @@ img.fit { max-width: 100%; max-height: 100%; object-fit: contain; display: block
 .lbl { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .help { display: inline-flex; color: var(--muted); opacity: .65; cursor: help; flex: none; }
 .help:hover { opacity: 1; color: var(--text); }
+.help { position: relative; }
+.help.on { opacity: 1; color: var(--accent-text); }
+.helppop { position: fixed; z-index: 80; box-sizing: border-box; padding: 9px 11px; background: var(--pop); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-2);
+  color: var(--text); font-size: 12px; font-weight: 400; line-height: 1.5; letter-spacing: normal; text-transform: none; text-align: left; white-space: normal; cursor: default; }
 .row .ctl { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .row .hint { grid-column: 2; color: var(--muted); font-size: 11px; }
 .lbl { color: var(--muted); }
@@ -537,3 +541,86 @@ input.tiny { width: 54px; flex: none; }
 @keyframes fadein { from { opacity: 0; } }
 @keyframes popin { from { opacity: 0; transform: translateY(6px) scale(.985); } }
 @media (prefers-reduced-motion: reduce) { .modal, .sheet { animation: none; } .homecard:hover { transform: none; } }
+
+/* ---------------------------------------------------------------- phones and touch */
+.grabber { display: none; }
+@media (pointer: coarse) {
+  /* a field with text under 16 px makes iOS zoom the whole page in */
+  input[type=text], input:not([type]), input[type=number], select, textarea { font-size: 16px; }
+  /* no double-tap zoom of the page on the controls */
+  button, select, input, label { touch-action: manipulation; }
+}
+/* a phone held upright (and any narrow window): the image on top, the settings under it */
+@media (max-width: 700px) {
+  .topbar { height: 44px; padding: 0 6px; gap: 2px; }
+  .logo { font-size: 0; gap: 0; margin-right: 0; padding: 4px; }
+  .modeswitch { margin-right: 2px; }
+  .modeswitch .seg button { padding: 3px 9px; }
+  .topbar .tb { padding: 6px; }
+  .topbar .tb > span, .topbar .sep, .topbar .webtag { display: none; }
+  /* the menus: the width of the screen, under the top bar */
+  .menupop, .menupop.right { position: fixed; top: 48px; left: 8px; right: 8px; min-width: 0; max-width: none; max-height: calc(100vh - 64px); max-height: calc(100dvh - 64px); overflow: auto; }
+
+  .app { display: flex; flex-direction: column; }
+  .app > .stage { flex: 1 1 0; min-height: 0; }
+  .app > .side { flex: 0 0 54%; min-height: 0; border-left: 0; border-top: 1px solid var(--line); }
+  .app > .side.closed { flex-basis: auto; }
+  .side.closed > .scroll { display: none; }
+  .grabber { display: flex; align-items: center; justify-content: center; width: 100%; height: 22px; padding: 0; border: 0; border-bottom: 1px solid var(--line); background: var(--bar); color: var(--muted); cursor: pointer; }
+  .side.closed .grabber .ico { transform: rotate(180deg); }
+
+  /* the bar above the image: one row that scrolls sideways; fingers zoom, so no zoom steps */
+  .stage > .toolbar:not(.sub) { min-height: 42px; padding: 5px 8px; gap: 6px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .stage > .toolbar:not(.sub)::-webkit-scrollbar { display: none; }
+  .stage > .toolbar:not(.sub) > * { flex: none; }
+  .zoomstep, .zoom100 { display: none; }
+  .zoomv { min-width: 0; padding: 0 2px; }
+  .toolbar.sub { min-height: 40px; padding: 4px 8px; gap: 6px; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .toolbar.sub::-webkit-scrollbar { display: none; }
+  .toolbar.sub > * { flex: none; }
+  .toolbar .brushsize { width: 110px; }
+  .statusbar { min-height: 24px; padding: 2px 10px; gap: 8px; font-size: 11px; }
+  .statusbar .mono, .statusbar .sbtn { display: none; }
+
+  .sidetabs button { padding: 6px 0 5px; font-size: 10.5px; }
+  .scroll { padding: 10px 12px 14px; }
+  .foot { padding: 8px 12px 10px; }
+  .foot .alerts { gap: 4px; margin-bottom: 6px; }
+  .foot .warn, .foot .error, .foot .ok { padding: 5px 8px; font-size: 11.5px; }
+  .foot .btn.big { min-height: 40px; padding: 8px 12px; }
+  .foot .testsheet { display: none; }
+
+  .home { padding: 18px 14px 20px; }
+  .homecards { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .homeart { height: 112px; }
+}
+/* a small phone (iPhone SE, 320 px): the top bar without the menus' arrows */
+@media (max-width: 380px) {
+  .topbar { padding: 0 4px; gap: 1px; }
+  .topbar .tb { padding: 5px; }
+  .topbar .menu > .tb > .ico:last-child { display: none; }
+  .modeswitch .seg button { padding: 3px 7px; }
+}
+/* a phone held sideways: little height. The settings scroll as one (the tabs stay on top,
+   export at the end), the bars are lower */
+@media (max-height: 520px) and (min-width: 701px) {
+  .topbar { height: 40px; }
+  .stage > .toolbar:not(.sub) { min-height: 40px; padding: 4px 8px; gap: 6px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .stage > .toolbar:not(.sub)::-webkit-scrollbar { display: none; }
+  .stage > .toolbar:not(.sub) > * { flex: none; }
+  .zoomstep, .zoom100 { display: none; }
+  .toolbar.sub { min-height: 40px; padding: 4px 8px; gap: 6px; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .toolbar.sub::-webkit-scrollbar { display: none; }
+  .toolbar.sub > * { flex: none; }
+  .toolbar .brushsize { width: 110px; }
+  .statusbar { min-height: 22px; padding: 1px 10px; font-size: 11px; }
+  .statusbar .mono, .statusbar .sbtn { display: none; }
+  .app { grid-template-columns: minmax(0, 1fr) 320px; }
+  .side { overflow-y: auto; overscroll-behavior: contain; }
+  .side > .sidetabs { position: sticky; top: 0; z-index: 2; }
+  .side > .scroll { flex: none; overflow: visible; }
+  .sidetabs button { padding: 5px 0 4px; font-size: 10.5px; }
+  .foot { padding: 8px 12px 10px; }
+  .foot .warn, .foot .error, .foot .ok { padding: 5px 8px; font-size: 11.5px; }
+  .foot .btn.big { min-height: 38px; padding: 7px 12px; }
+}

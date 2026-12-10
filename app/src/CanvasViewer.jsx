@@ -1,6 +1,8 @@
 // Photoshop-like viewer: one <canvas>, zoom at the cursor (wheel / Ctrl+wheel / pinch),
 // pan (drag, Space+drag, middle button), Ctrl+0 fit, Ctrl+1 100 %, Ctrl +/- steps,
-// transparency grid behind the image, split view, crop tool.
+// transparency grid behind the image, split view, crop tool. Fingers too: one finger is the
+// left mouse button, two fingers pinch to zoom and move the image, a double tap is a
+// double click.
 //
 // Pixels come from the backend in tiles of TILE print pixels per side at mip level L
 // (1 tile pixel = 2^L x 2^L print pixels, box average). A small overview image covers
@@ -183,8 +185,9 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
   const cancelCrop = () => {
     onCropExit && onCropExit()
   }
-  /** which part of the crop box is under the screen point: handle id, 'in' or null */
-  const cropHit = (sx, sy) => {
+  /** which part of the crop box is under the screen point: handle id, 'in' or null
+   *  (t: how near a side counts, screen px; wider for a finger) */
+  const cropHit = (sx, sy, t = 7) => {
     const d = cropDraft.current
     if (!d) return null
     const v = view.current
@@ -192,7 +195,6 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
     const Y0 = v.y + d[1] * v.z
     const X1 = v.x + d[2] * v.z
     const Y1 = v.y + d[3] * v.z
-    const t = 7
     const nx = Math.abs(sx - X0) <= t ? 'w' : Math.abs(sx - X1) <= t ? 'e' : ''
     const ny = Math.abs(sy - Y0) <= t ? 'n' : Math.abs(sy - Y1) <= t ? 's' : ''
     const inX = sx > X0 - t && sx < X1 + t
@@ -647,178 +649,336 @@ const CanvasViewer = React.forwardRef(function CanvasViewer(props, ref) {
     draw()
   }
 
-  const nearDivider = (sx) => {
+  const nearDivider = (sx, tol) => {
     if (mode !== 'split') return false
     const v = view.current
-    return Math.abs(v.x + w * v.z * splitRef.current - sx) < 6
+    return Math.abs(v.x + w * v.z * splitRef.current - sx) < tol
   }
 
-  const down = (e) => {
-    const [sx, sy] = local(e)
+  // ------------------------------------------------------------ mouse, pen and fingers
+  // Pointer events: the mouse, a pen and each finger alike. A drag keeps its pointer
+  // (pointer capture), so it goes on outside the canvas as a mouse drag always did.
+  const fingers = useRef(new Map()) // pointerId -> [sx, sy] of each finger on the canvas
+  const pinch = useRef(null) // two fingers: {d, cx, cy, v} = their distance and centre at the start, the view then
+  const tapAt = useRef(null) // the finger down now: {id, t, x, y} (a tap is short and still)
+  const lastTap = useRef({ t: -1e9, x: 0, y: 0 }) // the last tap, for a double tap
+  const touchedAt = useRef(-1e9) // a double click the browser sends after a double tap is not a second one
+
+  const capture = (e) => {
+    try {
+      wrap.current.setPointerCapture(e.pointerId)
+    } catch {
+      // the pointer is gone already
+    }
+  }
+
+  /** a press at (sx, sy): what it starts depends on the tool; true = a drag follows the pointer */
+  const begin = (e, sx, sy, touch) => {
     const br = live.current.brush
-    const pan = e.button === 1 || space.current || (!cropping && !br && e.button === 0 && !nearDivider(sx))
-    if (e.button === 0 && nearDivider(sx) && !space.current) {
-      drag.current = { kind: 'split' }
-    } else if (br && e.button === 0 && !space.current && br.tool === 'poligon') {
-      // a corner; on the first corner again (within 8 screen px): close
-      const q = toPrint(sx, sy)
-      const p = poly.current
-      const z = view.current.z
-      if (p.length >= 3 && Math.hypot((q[0] - p[0][0]) * z, (q[1] - p[0][1]) * z) <= 8) finishPoly()
-      else poly.current = [...p, q]
-      hover.current = q
+    const left = e.button === 0
+    // a finger takes the split line from a little way off; less with a brush, so it can paint close to it
+    const divider = nearDivider(sx, touch ? (br ? 14 : 24) : 6)
+    const pan = e.button === 1 || space.current || (!cropping && !br && left && !divider)
+    const id = e.pointerId
+    if (left && divider && !space.current) {
+      drag.current = { kind: 'split', id }
+    } else if (br && left && !space.current && br.tool === 'poligon') {
+      // a finger sets its corner when it lifts (a second finger to zoom sets none)
+      if (touch) {
+        drag.current = { kind: 'corner', id, sx, sy }
+        return true
+      }
+      corner(sx, sy, 8)
+      return false
+    } else if (br && left && !space.current && br.tool === 'laso') {
+      drag.current = { kind: 'lasso', id, pts: [toPrint(sx, sy)] }
       draw()
-      return
-    } else if (br && e.button === 0 && !space.current && br.tool === 'laso') {
-      drag.current = { kind: 'lasso', pts: [toPrint(sx, sy)] }
-      draw()
-    } else if (br && e.button === 0 && !space.current) {
+    } else if (br && left && !space.current) {
       const q = toPrint(sx, sy)
-      drag.current = { kind: 'brush', stroke: { mode: br.mode, r: br.r, pts: [q] } }
+      drag.current = { kind: 'brush', id, stroke: { mode: br.mode, r: br.r, pts: [q] } }
       draw()
     } else if (pan) {
       e.preventDefault()
-      drag.current = { kind: 'pan', sx, sy, x: view.current.x, y: view.current.y }
+      drag.current = { kind: 'pan', id, sx, sy, x: view.current.x, y: view.current.y }
       setCursor('grabbing')
-    } else if (cropping && e.button === 0) {
+    } else if (cropping && left) {
       const [px, py] = toPrint(sx, sy)
-      const hit = cropHit(sx, sy)
+      const hit = cropHit(sx, sy, touch ? 20 : 7)
       if (hit) {
         // move ('in') or resize at a handle
-        drag.current = { kind: 'cropedit', hit, p0: [px, py], d0: [...cropDraft.current] }
+        drag.current = { kind: 'cropedit', id, hit, p0: [px, py], d0: [...cropDraft.current] }
       } else {
         const q = [Math.max(0, Math.min(w, px)), Math.max(0, Math.min(h, py))]
-        drag.current = { kind: 'crop', q }
+        drag.current = { kind: 'crop', id, q }
         cropDraft.current = [q[0], q[1], q[0], q[1]]
       }
-    } else return
-    const mv = (ev) => {
-      const [mx, my] = local(ev)
-      const d = drag.current
-      if (!d) return
-      if (d.kind === 'pan') {
-        view.current = { ...view.current, x: d.x + mx - d.sx, y: d.y + my - d.sy, fit: false }
-      } else if (d.kind === 'brush') {
-        const q = toPrint(mx, my)
-        const pts = d.stroke.pts
-        const last = pts[pts.length - 1]
-        // a point every ~1/4 brush radius (and at least every 2 screen px)
-        const step = Math.max(d.stroke.r / 4, 2 / view.current.z)
-        if (Math.hypot(q[0] - last[0], q[1] - last[1]) >= step) pts.push(q)
-        hover.current = q
-      } else if (d.kind === 'lasso') {
-        // a corner every 2 screen px
-        const q = toPrint(mx, my)
-        const last = d.pts[d.pts.length - 1]
-        if (Math.hypot(q[0] - last[0], q[1] - last[1]) * view.current.z >= 2) d.pts.push(q)
-        hover.current = q
-      } else if (d.kind === 'split') {
-        const v = view.current
-        splitRef.current = Math.max(0, Math.min(1, (mx - v.x) / (w * v.z)))
-        setSplit(splitRef.current)
-      } else if (d.kind === 'crop') {
-        const [px, py] = toPrint(mx, my)
-        const q = [Math.max(0, Math.min(w, px)), Math.max(0, Math.min(h, py))]
-        cropDraft.current = [Math.min(d.q[0], q[0]), Math.min(d.q[1], q[1]), Math.max(d.q[0], q[0]), Math.max(d.q[1], q[1])]
-      } else if (d.kind === 'cropedit') {
-        const [px, py] = toPrint(mx, my)
-        const dx = px - d.p0[0]
-        const dy = py - d.p0[1]
-        let [a, b, c2, e2] = d.d0
-        const min = 8
-        if (d.hit === 'in') {
-          const bw = c2 - a
-          const bh = e2 - b
-          a = Math.max(0, Math.min(w - bw, a + dx))
-          b = Math.max(0, Math.min(h - bh, b + dy))
-          c2 = a + bw
-          e2 = b + bh
-        } else {
-          if (d.hit.includes('w')) a = Math.max(0, Math.min(c2 - min, a + dx))
-          if (d.hit.includes('e')) c2 = Math.min(w, Math.max(a + min, c2 + dx))
-          if (d.hit.includes('n')) b = Math.max(0, Math.min(e2 - min, b + dy))
-          if (d.hit.includes('s')) e2 = Math.min(h, Math.max(b + min, e2 + dy))
-          // Shift on a corner: keep the original aspect ratio
-          if (ev.shiftKey && d.hit.length === 2) {
-            const r = (d.d0[2] - d.d0[0]) / (d.d0[3] - d.d0[1])
-            const nw = c2 - a
-            const nh = e2 - b
-            if (nw / nh > r) {
-              const tw = nh * r
-              if (d.hit.includes('w')) a = c2 - tw
-              else c2 = a + tw
-            } else {
-              const th = nw / r
-              if (d.hit.includes('n')) b = e2 - th
-              else e2 = b + th
-            }
+    } else return false
+    return true
+  }
+
+  /** a polygon corner at (sx, sy); on the first corner again (within `near` screen px): close */
+  const corner = (sx, sy, near) => {
+    const q = toPrint(sx, sy)
+    const p = poly.current
+    const z = view.current.z
+    if (p.length >= 3 && Math.hypot((q[0] - p[0][0]) * z, (q[1] - p[0][1]) * z) <= near) finishPoly()
+    else poly.current = [...p, q]
+    hover.current = q
+    draw()
+  }
+
+  /** the drag follows its pointer to (mx, my) */
+  const follow = (e, mx, my) => {
+    const d = drag.current
+    if (d.kind === 'pan') {
+      view.current = { ...view.current, x: d.x + mx - d.sx, y: d.y + my - d.sy, fit: false }
+    } else if (d.kind === 'brush') {
+      const q = toPrint(mx, my)
+      const pts = d.stroke.pts
+      const last = pts[pts.length - 1]
+      // a point every ~1/4 brush radius (and at least every 2 screen px)
+      const step = Math.max(d.stroke.r / 4, 2 / view.current.z)
+      if (Math.hypot(q[0] - last[0], q[1] - last[1]) >= step) pts.push(q)
+      hover.current = q
+    } else if (d.kind === 'lasso') {
+      // a corner every 2 screen px
+      const q = toPrint(mx, my)
+      const last = d.pts[d.pts.length - 1]
+      if (Math.hypot(q[0] - last[0], q[1] - last[1]) * view.current.z >= 2) d.pts.push(q)
+      hover.current = q
+    } else if (d.kind === 'split') {
+      const v = view.current
+      splitRef.current = Math.max(0, Math.min(1, (mx - v.x) / (w * v.z)))
+      setSplit(splitRef.current)
+    } else if (d.kind === 'crop') {
+      const [px, py] = toPrint(mx, my)
+      const q = [Math.max(0, Math.min(w, px)), Math.max(0, Math.min(h, py))]
+      cropDraft.current = [Math.min(d.q[0], q[0]), Math.min(d.q[1], q[1]), Math.max(d.q[0], q[0]), Math.max(d.q[1], q[1])]
+    } else if (d.kind === 'cropedit') {
+      const [px, py] = toPrint(mx, my)
+      const dx = px - d.p0[0]
+      const dy = py - d.p0[1]
+      let [a, b, c2, e2] = d.d0
+      const min = 8
+      if (d.hit === 'in') {
+        const bw = c2 - a
+        const bh = e2 - b
+        a = Math.max(0, Math.min(w - bw, a + dx))
+        b = Math.max(0, Math.min(h - bh, b + dy))
+        c2 = a + bw
+        e2 = b + bh
+      } else {
+        if (d.hit.includes('w')) a = Math.max(0, Math.min(c2 - min, a + dx))
+        if (d.hit.includes('e')) c2 = Math.min(w, Math.max(a + min, c2 + dx))
+        if (d.hit.includes('n')) b = Math.max(0, Math.min(e2 - min, b + dy))
+        if (d.hit.includes('s')) e2 = Math.min(h, Math.max(b + min, e2 + dy))
+        // Shift on a corner: keep the original aspect ratio
+        if (e.shiftKey && d.hit.length === 2) {
+          const r = (d.d0[2] - d.d0[0]) / (d.d0[3] - d.d0[1])
+          const nw = c2 - a
+          const nh = e2 - b
+          if (nw / nh > r) {
+            const tw = nh * r
+            if (d.hit.includes('w')) a = c2 - tw
+            else c2 = a + tw
+          } else {
+            const th = nw / r
+            if (d.hit.includes('n')) b = e2 - th
+            else e2 = b + th
           }
         }
-        cropDraft.current = [a, b, c2, e2]
       }
-      report(mx, my)
+      cropDraft.current = [a, b, c2, e2]
+    } else return
+    report(mx, my)
+    draw()
+  }
+
+  /** the drag ends: a stroke or an area goes to the app, a crop box stays */
+  const finish = () => {
+    const d = drag.current
+    drag.current = null
+    if (!d) return
+    if (d.kind === 'brush') {
+      painted.current = [...painted.current, d.stroke]
+      live.current.brush?.onStroke(d.stroke.pts)
+      draw()
+      return
+    }
+    if (d.kind === 'lasso') {
+      sendArea(d.pts)
+      draw()
+      return
+    }
+    if (d.kind === 'corner') {
+      corner(d.sx, d.sy, 22)
+      return
+    }
+    if (d.kind === 'crop' && cropDraft.current) {
+      // a click without a drag keeps the previous box
+      const c = cropDraft.current
+      if (c[2] - c[0] < 8 || c[3] - c[1] < 8) cropDraft.current = live.current.crop ? [...live.current.crop] : [0, 0, w, h]
       draw()
     }
-    const up = () => {
-      window.removeEventListener('mousemove', mv)
-      window.removeEventListener('mouseup', up)
-      const d = drag.current
-      drag.current = null
-      if (d && d.kind === 'brush') {
-        painted.current = [...painted.current, d.stroke]
-        live.current.brush?.onStroke(d.stroke.pts)
-        draw()
-        return
-      }
-      if (d && d.kind === 'lasso') {
-        sendArea(d.pts)
-        draw()
-        return
-      }
-      if (d && d.kind === 'crop' && cropDraft.current) {
-        // a click without a drag keeps the previous box
-        const c = cropDraft.current
-        if (c[2] - c[0] < 8 || c[3] - c[1] < 8) cropDraft.current = live.current.crop ? [...live.current.crop] : [0, 0, w, h]
-        draw()
-      }
-      setCursor('grab')
-    }
-    window.addEventListener('mousemove', mv)
-    window.addEventListener('mouseup', up)
+    setCursor('grab')
   }
-  const move = (e) => {
+
+  /** the drag stops without its effect (a second finger came, the touch was cancelled) */
+  const drop = () => {
+    const d = drag.current
+    drag.current = null
+    if (!d) return
+    if (d.kind === 'crop') cropDraft.current = live.current.crop ? [...live.current.crop] : [0, 0, w, h]
+    else if (d.kind === 'cropedit') cropDraft.current = [...d.d0]
+    hover.current = null
+    draw()
+    setCursor(live.current.brush ? 'crosshair' : 'grab')
+  }
+
+  /** two fingers: zoom and pan from here on */
+  const startPinch = () => {
+    const [a, b] = [...fingers.current.values()]
+    pinch.current = { d: Math.max(1, Math.hypot(a[0] - b[0], a[1] - b[1])), cx: (a[0] + b[0]) / 2, cy: (a[1] + b[1]) / 2, v: { ...view.current } }
+  }
+
+  const pdown = (e) => {
     const [sx, sy] = local(e)
-    if (!drag.current) {
-      if (nearDivider(sx)) setCursor('ew-resize')
-      else if (space.current) setCursor('grab')
-      else if (cropping) setCursor(CROP_CURSOR[cropHit(sx, sy)] || 'crosshair')
-      else if (brush) setCursor('crosshair')
-      else setCursor('grab')
+    const touch = e.pointerType === 'touch'
+    if (touch) {
+      touchedAt.current = e.timeStamp
+      fingers.current.set(e.pointerId, [sx, sy])
+      capture(e)
+      if (fingers.current.size > 2) return
+      if (fingers.current.size === 2) {
+        // a second finger: what the first one started is dropped, the two zoom and pan
+        drop()
+        tapAt.current = null
+        startPinch()
+        return
+      }
+      // the second tap of a double tap: a double click
+      const lt = lastTap.current
+      if (e.timeStamp - lt.t < 350 && Math.hypot(sx - lt.x, sy - lt.y) < 30) {
+        lastTap.current = { t: -1e9, x: 0, y: 0 }
+        tapAt.current = null
+        dblAt(sx, sy)
+        return
+      }
+      tapAt.current = { id: e.pointerId, t: e.timeStamp, x: sx, y: sy }
     }
+    if (begin(e, sx, sy, touch) && !touch) capture(e)
+  }
+
+  const pmove = (e) => {
+    const [mx, my] = local(e)
+    if (e.pointerType === 'touch') {
+      if (!fingers.current.has(e.pointerId)) return
+      fingers.current.set(e.pointerId, [mx, my])
+      const pc = pinch.current
+      if (pc) {
+        const [a, b] = [...fingers.current.values()]
+        const nz = Math.max(MIN_Z, Math.min(MAX_Z, (pc.v.z * Math.max(1, Math.hypot(a[0] - b[0], a[1] - b[1]))) / pc.d))
+        // the image point under the fingers' first centre stays under their centre
+        const px = (pc.cx - pc.v.x) / pc.v.z
+        const py = (pc.cy - pc.v.y) / pc.v.z
+        view.current = { z: nz, x: (a[0] + b[0]) / 2 - px * nz, y: (a[1] + b[1]) / 2 - py * nz, fit: false }
+        draw()
+        report(null, null)
+        return
+      }
+    }
+    const d = drag.current
+    if (d) {
+      if (d.id === e.pointerId) follow(e, mx, my)
+      return
+    }
+    if (e.pointerType === 'touch') return
+    // the mouse (or a pen) over the image: the cursor, the brush outline, the position
+    if (nearDivider(mx, 6)) setCursor('ew-resize')
+    else if (space.current) setCursor('grab')
+    else if (cropping) setCursor(CROP_CURSOR[cropHit(mx, my)] || 'crosshair')
+    else if (brush) setCursor('crosshair')
+    else setCursor('grab')
     if (brush) {
-      hover.current = toPrint(sx, sy)
+      hover.current = toPrint(mx, my)
       draw()
     }
-    report(sx, sy)
+    report(mx, my)
   }
-  const dbl = (e) => {
-    const [sx, sy] = local(e)
+
+  const pup = (e) => {
+    if (e.pointerType === 'touch') {
+      if (!fingers.current.delete(e.pointerId)) return
+      const ta = tapAt.current
+      if (ta && ta.id === e.pointerId) {
+        tapAt.current = null
+        const [ux, uy] = local(e)
+        // a tap: short and still (maybe the first of a double tap)
+        if (e.timeStamp - ta.t < 300 && Math.hypot(ux - ta.x, uy - ta.y) < 12) lastTap.current = { t: e.timeStamp, x: ux, y: uy }
+      }
+      if (pinch.current) {
+        pinch.current = null
+        if (fingers.current.size >= 2) startPinch()
+        else if (fingers.current.size === 1) {
+          // the finger still down moves the image on
+          const [[id, [sx, sy]]] = fingers.current
+          drag.current = { kind: 'pan', id, sx, sy, x: view.current.x, y: view.current.y }
+        }
+        return
+      }
+      if (drag.current?.id === e.pointerId) finish()
+      if (!fingers.current.size) {
+        // no finger on the image: no brush outline, no position
+        hover.current = null
+        draw()
+        report(null, null)
+      }
+      return
+    }
+    if (drag.current?.id === e.pointerId) finish()
+  }
+
+  const pcancel = (e) => {
+    if (e.pointerType === 'touch') {
+      fingers.current.delete(e.pointerId)
+      tapAt.current = null
+      if (pinch.current) {
+        pinch.current = null
+        return
+      }
+    }
+    if (drag.current?.id === e.pointerId) drop()
+  }
+
+  const pleave = (e) => {
+    if (e.pointerType === 'touch' || drag.current) return
+    hover.current = null
+    draw()
+    report(null, null)
+  }
+
+  const dblAt = (sx, sy) => {
     if (cropping) {
-      if (cropHit(sx, sy) === 'in') applyCrop()
+      if (cropHit(sx, sy, 20) === 'in') applyCrop()
       return
     }
     if (brush) {
-      // the two clicks of a double click were corners already
+      // the two clicks (taps) of a double click were corners already
       if (brush.tool === 'poligon' && poly.current.length >= 3) finishPoly()
       return
     }
     if (Math.abs(view.current.z * dpr() - 1) < 1e-6) fitView()
     else zoomAt(1 / dpr(), sx, sy)
   }
+  const dbl = (e) => {
+    // after a double tap (done above) the browser may send a double click of its own
+    if (e.timeStamp - touchedAt.current < 800) return
+    dblAt(...local(e))
+  }
 
   return (
-    <div className="viewer canvas" ref={wrap} style={{ cursor }} onMouseDown={down} onMouseMove={move} onDoubleClick={dbl}
-      onMouseLeave={() => { hover.current = null; draw(); report(null, null) }} onContextMenu={(e) => e.preventDefault()}>
+    <div className="viewer canvas" ref={wrap} style={{ cursor }} onPointerDown={pdown} onPointerMove={pmove} onPointerUp={pup}
+      onPointerCancel={pcancel} onPointerLeave={pleave} onDoubleClick={dbl} onContextMenu={(e) => e.preventDefault()}>
       <canvas ref={cv} />
     </div>
   )

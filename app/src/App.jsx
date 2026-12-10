@@ -124,6 +124,9 @@ export default function App() {
   const [filmView, setFilmView] = useState(null) // sablon: film index shown, null = simulated print
   const [hiddenFilms, setHiddenFilms] = useState([]) // sablon: films switched off in the simulated print (indices)
   const [sec, setSec] = useState('gambar') // side panel section of the Desain tab
+  // on a phone the settings are a sheet under the image: lowered, only its tabs and the
+  // export button show and the image gets the room
+  const [sheetOpen, setSheetOpen] = useState(true)
   const tabRef = useRef(tab)
   tabRef.current = tab
   const homeRef = useRef(home)
@@ -1346,11 +1349,11 @@ export default function App() {
         <span className="grow" />
         <Seg value={backdrop} onChange={setBackdrop} options={[['shirt', L('Warna kaos', 'Shirt')], ['grid', L('Transparan', 'Transparent')]]} />
         <div className="zoombox">
-          <button className="btn icon" type="button" title={L('Perkecil (Ctrl -)', 'Zoom out (Ctrl -)')} onClick={() => viewer.current?.zoomOut()}><Icon name="zoomout" /></button>
+          <button className="btn icon zoomstep" type="button" title={L('Perkecil (Ctrl -)', 'Zoom out (Ctrl -)')} onClick={() => viewer.current?.zoomOut()}><Icon name="zoomout" /></button>
           <span className="mono zoomv">{(view.zoom * 100).toFixed(view.zoom < 0.1 ? 1 : 0)}%</span>
-          <button className="btn icon" type="button" title={L('Perbesar (Ctrl +)', 'Zoom in (Ctrl +)')} onClick={() => viewer.current?.zoomIn()}><Icon name="zoomin" /></button>
+          <button className="btn icon zoomstep" type="button" title={L('Perbesar (Ctrl +)', 'Zoom in (Ctrl +)')} onClick={() => viewer.current?.zoomIn()}><Icon name="zoomin" /></button>
           <button className="btn icon" type="button" title={L('Pas layar (Ctrl 0)', 'Fit (Ctrl 0)')} onClick={() => viewer.current?.fit()}><Icon name="fit" /></button>
-          <button className="btn" type="button" title={L('Ukuran cetak 1:1 (Ctrl 1)', 'Print size 1:1 (Ctrl 1)')} onClick={() => viewer.current?.actual()}>100%</button>
+          <button className="btn zoom100" type="button" title={L('Ukuran cetak 1:1 (Ctrl 1)', 'Print size 1:1 (Ctrl 1)')} onClick={() => viewer.current?.actual()}>100%</button>
         </div>
       </div>
       {brushView && (
@@ -2303,10 +2306,14 @@ export default function App() {
   const sectionBody = { gambar: sectionGambar, kaos: sectionKaos, ukuran: sectionUkuran, halftone: sectionHalftone, warna: sectionWarna, tekstur: sectionTekstur }[sablon && sec === 'halftone' ? 'warna' : !sablon && sec === 'warna' ? 'halftone' : sec]
 
   const sideDesain = (
-    <aside className="side">
+    <aside className={sheetOpen ? 'side' : 'side closed'}>
+      <button type="button" className="grabber" aria-expanded={sheetOpen} onClick={() => setSheetOpen((o) => !o)}
+        title={sheetOpen ? L('Turunkan panel: gambar lebih besar', 'Lower the panel: a bigger image') : L('Naikkan panel pengaturan', 'Raise the settings panel')}>
+        <Icon name="chevron" size={14} />
+      </button>
       <nav className="sidetabs">
         {SECTIONS.map(([v, ic, l]) => (
-          <button key={v} type="button" className={sec === v ? 'on' : ''} onClick={() => setSec(v)}>
+          <button key={v} type="button" className={sec === v ? 'on' : ''} onClick={() => { setSec(v); setSheetOpen(true) }}>
             <Icon name={ic} size={18} /><span>{l}</span>
           </button>
         ))}
