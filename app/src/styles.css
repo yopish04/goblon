@@ -595,11 +595,15 @@ input.tiny { width: 54px; flex: none; }
   .toolbar.sub { min-height: 40px; padding: 4px 8px; gap: 6px; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
   .toolbar.sub::-webkit-scrollbar { display: none; }
   .toolbar.sub > * { flex: none; }
+  /* the mockup's save button stays in sight at the right end of the strip, over the controls that scroll under it */
+  .toolbar.sub.mockbar { padding-right: 0; }
+  .mockbar .mocksave { position: sticky; right: 0; z-index: 1; align-self: stretch; display: flex; align-items: center; padding: 0 8px 0 14px; background: linear-gradient(to right, transparent, var(--panel) 12px); }
   .toolbar .brushsize { width: 110px; }
   .statusbar { min-height: 24px; padding: 2px 10px; gap: 8px; font-size: 11px; }
   .mockinfo { left: 6px; bottom: 6px; font-size: 11px; padding: 3px 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mockinfo .wideonly { display: none; }
   .mockbar select { max-width: 140px; }
+  .mockbar .wideonly { display: none; }
   .statusbar .mono, .statusbar .sbtn { display: none; }
 
   .sidetabs button { padding: 6px 0 5px; font-size: 10.5px; }
@@ -632,6 +636,8 @@ input.tiny { width: 54px; flex: none; }
   .toolbar.sub { min-height: 40px; padding: 4px 8px; gap: 6px; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
   .toolbar.sub::-webkit-scrollbar { display: none; }
   .toolbar.sub > * { flex: none; }
+  .toolbar.sub.mockbar { padding-right: 0; }
+  .mockbar .mocksave { position: sticky; right: 0; z-index: 1; align-self: stretch; display: flex; align-items: center; padding: 0 8px 0 14px; background: linear-gradient(to right, transparent, var(--panel) 12px); }
   .toolbar .brushsize { width: 110px; }
   .statusbar { min-height: 22px; padding: 1px 10px; font-size: 11px; }
   .statusbar .mono, .statusbar .sbtn { display: none; }

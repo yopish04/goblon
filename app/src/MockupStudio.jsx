@@ -547,9 +547,11 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
           ? L('Mockup memakai hasil cetak yang sebenarnya, dalam ukuran cm aslinya di kaos ukuran yang dipilih. Geser cetakan di gambar (dekat garis tengah otomatis menempel ke tengah). Ganti warna kaos = hasil cetak dibuat ulang untuk warna itu.', 'The mockup uses the actual print, at its real size in cm on the chosen shirt size. Drag the print on the picture (near the middle it snaps to the centre). Another shirt colour = the print is made again for that colour.')
           : L('Foto kaos polos milik Anda (tampak depan, rata). Geser cetakan; ubah ukurannya dengan titik di sudut, cubit dua jari, atau roda mouse. Lipatan dan bayangan kain di foto ikut ke cetakan.', 'Your own photo of a blank shirt (front, flat). Drag the print; size it with the corner dot, two fingers, or the mouse wheel. The folds and shading of the cloth in the photo carry over to the print.')} />
         <span className="grow" />
-        <button className="btn primary" type="button" disabled={!good || !pr || saving} onClick={saveIt}>
-          <Icon name="download" /><span>{saving ? L('Menyimpan…', 'Saving…') : L('Simpan mockup', 'Save mockup')}</span>
-        </button>
+        <span className="mocksave">
+          <button className="btn primary" type="button" disabled={!good || !pr || saving} onClick={saveIt}>
+            <Icon name="download" /><span>{saving ? L('Menyimpan…', 'Saving…') : <>{L('Simpan', 'Save')}<span className="wideonly"> mockup</span></>}</span>
+          </button>
+        </span>
       </div>
       <div className={`viewer canvas mockview${hover ? ' over' : ''}`} ref={wrap} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
         onPointerLeave={(e) => e.pointerType === 'mouse' && !gest.current && hover && setHover(false)}>
