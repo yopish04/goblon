@@ -1,7 +1,7 @@
 [package]
 name = "studiozea-web"
 # the same number as the desktop app (app/src-tauri/Cargo.toml): the info sheet shows it
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "StudioZea in the browser: the engine as WebAssembly in a Web Worker"
 license = "UNLICENSED"

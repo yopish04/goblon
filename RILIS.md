@@ -1,20 +1,21 @@
-Versi 0.2.4: nada warna Presisi (warna cetak sama dengan desain di layar), proses 2-3x lebih cepat, halaman awal dengan file terakhir.
+Versi 0.2.5: grain vintage untuk semua pola halftone, export biasa + vintage sekaligus, dan studio mockup dengan kaos 3D realistis.
 
-Nada warna Presisi (DTF dan Sablon)
-- Pilihan baru "Nada warna": Presisi (bawaan) atau Klasik. Presisi menghitung ukuran titik dari cahaya, seperti mata mencampur titik dan kaos dari jarak lihat, jadi warna cetak sama dengan desain di layar. Abu-abu tengah, warna gelap, bayangan, glow dan pinggiran lembut tidak lagi tercetak lebih terang.
-- Nada paling terang dan paling gelap menjadi titik kecil berukuran minimum yang jarang, jadi ujung gradasi tidak terpotong mendadak.
-- Sablon: film dikalibrasi supaya setiap nada tercetak sesuai hitungan. Fade dan glow mengikuti desain, dan warna padat tetap padat (tanpa bintik lubang kecil).
-- Klasik tetap ada, dengan hasil sama persis seperti versi sebelumnya. Proyek yang disimpan sebelum versi ini tetap dibuka dengan Klasik.
-- Pratinjau saat diperkecil mencampur titik sebagai cahaya, seperti hasil cetak dilihat dari jauh.
+Grain vintage
+- Grain sekarang tekstur sendiri di tab Tekstur, bukan lagi pola halftone, jadi bisa dipakai bersama semua pola: AM, FM, Interlock dan dither.
+- Centang "Pakai grain" untuk menyalakan (bawaannya mati), lalu pilih jenisnya: Halus (butir ± 0,4 mm), Sedang (± 0,75 mm) atau Kasar (± 1,4 mm). Kekuatan 1-60 %, dengan cara Lubang, Campur atau Pudar.
+- Grain tidak pernah menyala sendiri: tidak ada preset yang menyalakannya, dan preset Vintage dihapus. Proyek lama yang memakai pola grain dibuka sebagai AM dengan grain yang sama.
 
-Lebih cepat
-- Export DTF 2-3x lebih cepat, sablon 1,4-2,6x lebih cepat.
-- File PNG hasil export kira-kira separuh ukuran sebelumnya, dengan piksel yang sama persis.
+Biasa + vintage sekaligus
+- Kalau ada tekstur yang aktif (grain atau tekstur gambar), satu kali export menyimpan dua hasil: nama_vintage dan nama_biasa (desain dan ukuran sama, tanpa tekstur). Berlaku untuk PNG DTF, film sablon dan export banyak.
+- Centang "Simpan juga versi biasa (tanpa tekstur)" bisa dimatikan kalau hanya perlu versi vintage.
 
-Tampilan
-- Warna tampilan lebih tenang, mengikuti warna logo.
-- Halaman awal dan editor kosong menampilkan gambar dan proyek yang terakhir dibuka. Satu klik membukanya lagi sebagai DTF atau Sablon, sesuai pemakaian terakhir.
-- Daftar pintasan keyboard: tekan ? atau F1, atau klik tombol Pintasan di status bar.
+Studio mockup
+- Tampilan Mockup baru di samping Split: hasil cetak di atas kaos 3D realistis dengan lipatan dan cahaya kain, kaos gambar biasa, atau foto kaos polos milik sendiri. Depan atau belakang, ukuran S sampai 3XL, posisi tengah, dada kiri, dada kanan atau punggung atas.
+- Warna kaos bebas, dan cetakan tampil sesuai ukuran aslinya di kaos.
+- Simpan mockup sebagai JPG atau PNG dengan tombol "Simpan mockup".
 
-PSD sablon
-- Setiap spot channel diberi nomor seperti buatan Photoshop, jadi file terbaca benar di Photoshop, GIMP, PhotoCraft dan program lain. Sebelumnya ada program yang menganggap channel pertama (underbase) sebagai transparansi.
+Sablon
+- Setiap film mendapat nama tinta sendiri. Warna ungu kebiruan dinamai Violet, dan nama yang masih sama diberi nomor (Hijau, Hijau 2) di daftar tinta, nama file film, lembar info dan channel PSD.
+
+Perbaikan
+- Pesan error di dekat tombol Export tidak lagi tampil dua kali.
