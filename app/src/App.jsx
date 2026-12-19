@@ -4,14 +4,14 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import logoMark from './logo-mark.svg'
-import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, uniqueNames, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode, toMarks, marksMinMargin, REG_SHAPES, GRAINS, GRAIN_MAX, hasTexture, plainPathOf } from './presets.js'
+import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, uniqueNames, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode, toMarks, marksMinMargin, REG_SHAPES, GRAINS, GRAIN_MAX, hasTexture, plainPathOf, PRESET_KEYS } from './presets.js'
 import { BRANDS } from './merek.js'
 import { STD, STD_ID, ALL_ID, allCatalog, inkKind, catalogPalette, inkTitle, inkRef, inkLine, splitLine, findInk, okCatalogs, readXlsx, catalogsFromSheets, hexToRgb8, lab8, nearestIn, brandName, inkShort } from './katalog.js'
 import CanvasViewer from './CanvasViewer.jsx'
 import { Help, Menu, NumField, Row, Seg, Slider, fmt, unpack } from './ui.jsx'
 import Icon from './icons.jsx'
 import GangSheet from './GangSheet.jsx'
-import MockupStudio, { MOCK_DEFAULTS } from './MockupStudio.jsx'
+import MockupStudio, { MOCK_DEFAULTS, mergeMock, mockPathOf, pickMock, renderMockup, restoreMockFiles, saveMockFile } from './MockupStudio.jsx'
 import { UpdateBar, useUpdater } from './Updater.jsx'
 import { THEMES, applyTheme, onSystemTheme } from './theme.js'
 import { L, LANGS, getLang, setLang } from './i18n.js'
@@ -333,18 +333,22 @@ export default function App() {
         if (Array.isArray(cfg.presets)) {
           setPresets(cfg.presets.filter((p) => p && typeof p.name === 'string' && p.name.trim() && p.settings && typeof p.settings === 'object').slice(0, 100))
         }
+        // the mockup studio as it was left (never set: its defaults)
+        setMock((m) => mergeMock(m, cfg.mockup))
       })
       .catch(() => {}) // damaged file: start with the defaults
       .finally(() => (loaded.current = true))
+    // the mockup's own photo and background picture, kept by the browser engine
+    restoreMockFiles(setMock).catch(() => {})
   }, [])
   useEffect(() => {
     if (!loaded.current) return undefined
     const t = setTimeout(() => {
-      const text = JSON.stringify({ app: 'StudioZea', version: 1, settings: pickSettings(s, LOOK_KEYS), presets, theme, lang, startMode: rememberMode ? s.printMode : null, myInks, katalog: catalogs, recent }, null, 1)
+      const text = JSON.stringify({ app: 'StudioZea', version: 1, settings: pickSettings(s, LOOK_KEYS), presets, theme, lang, startMode: rememberMode ? s.printMode : null, myInks, katalog: catalogs, recent, mockup: pickMock(mock) }, null, 1)
       invoke('save_config', { text }).catch(() => {})
     }, 600)
     return () => clearTimeout(t)
-  }, [s, presets, theme, lang, rememberMode, myInks, catalogs, recent])
+  }, [s, presets, theme, lang, rememberMode, myInks, catalogs, recent, mock])
 
   // ---------------------------------------------------------------- recently opened
   const recentCur = useRef(null) // the entry of the file open now: its print type follows a switch
@@ -539,12 +543,12 @@ export default function App() {
   const applyOwnPreset = (name) => {
     const p = presets.find((x) => x.name === name)
     setPresetSel(name)
-    if (p) setS((o) => mergeSettings(o, p.settings, LOOK_KEYS))
+    if (p) setS((o) => mergeSettings(o, p.settings, PRESET_KEYS))
   }
   const saveOwnPreset = () => {
     const name = (presetName || '').trim().slice(0, 60)
     if (!name) return
-    const entry = { name, settings: pickSettings(s, LOOK_KEYS) }
+    const entry = { name, settings: pickSettings(s, PRESET_KEYS) }
     setPresets((ps) => [...ps.filter((x) => x.name !== name), entry].sort((a, b) => a.name.localeCompare(b.name)))
     setPresetSel(name)
     setPresetName(null)
@@ -811,6 +815,38 @@ export default function App() {
   // the processed print has a vintage texture and the plain print is wanted too
   const dualOut = !!(res?.job?.settings?.distress?.length && s.dualOut !== false)
   const [saving, setSaving] = useState(false)
+
+  // ---------------------------------------------------------------- mockups saved with an export
+  // An export with s.mockOut keeps the prints it saved (mock ids, as they look over the
+  // shirt); here they become mockups with the mockup studio's last settings (never set:
+  // its defaults), saved next to their print files (web: offered as downloads).
+  const mockRef = useRef(mock)
+  mockRef.current = mock
+  // the halftone spacing the studio shows the print with
+  const mockLpi = () => Number(s.printMode === 'sablon' ? s.sepLpi : res?.screen?.lpi || s.lpi) || 0
+  /** items: [{id, path (of the print), cm: {w, h}, shirt (hex), lpi}] -> {saved, failed} */
+  const saveMockups = async (items) => {
+    const saved = []
+    const failed = []
+    for (const it of items) {
+      if (!it.id) continue
+      try {
+        const pk = unpack(await invoke('mock_print', { id: it.id }))
+        if (!pk) throw new Error(L('gambar cetak kosong', 'empty print'))
+        const { blob, ext, tag } = await renderMockup(mockRef.current, pk.canvas, it.shirt, it.cm, it.lpi)
+        pk.canvas.width = pk.canvas.height = 0
+        const path = mockPathOf(it.path, tag, ext)
+        saved.push(String((await saveMockFile(path, blob)) || path))
+      } catch (e) {
+        failed.push(String(e?.message || e))
+      }
+    }
+    return { saved, failed }
+  }
+  const mockText = ({ saved, failed }) => {
+    const names = saved.map((p) => p.split(/[\\/]/).pop()).join(', ')
+    return (saved.length ? ` Mockup: ${names}.` : '') + (failed.length ? L(` Mockup tidak tersimpan: ${failed[0]}`, ` Mockup not saved: ${failed[0]}`) : '')
+  }
   const exportFilms = async () => {
     if (!canExport || !res?.sablon || saving) return
     const base = (img?.name || 'desain').replace(/\.[^.]+$/, '')
@@ -821,8 +857,13 @@ export default function App() {
     setSaving(true)
     try {
       const plainPath = dual ? plainPathOf(p) : null
-      const files = await invoke('sep_export', { path: p, names: filmNames(), marginMm: Number(s.sepMargin) || 0, out: filmOut(), plainPath })
-      flash(dual ? savedDualText(files) : savedText(files))
+      const mk = s.mockOut !== false
+      const at = { cm: { w: res.width_cm, h: res.height_cm }, shirt: shirtCss(s), lpi: mockLpi() }
+      const r = await invoke('sep_export', { path: p, names: filmNames(), marginMm: Number(s.sepMargin) || 0, out: filmOut(), plainPath, mock: mk })
+      const files = r.files
+      // the simulated prints: vintage (or the only one) and plain, as mockups
+      const extra = mk && r.mock?.length ? mockText(await saveMockups(r.mock.map((id, k) => ({ ...at, id, path: k ? plainPath : p })))) : ''
+      flash((dual ? savedDualText(files) : savedText(files)) + extra)
     } catch (e) {
       setErr(String(e))
     } finally {
@@ -853,13 +894,17 @@ export default function App() {
     if (!p) return
     setSaving(true)
     try {
-      const r = await invoke('export_png', { path: p, marginMm: Number(s.marginMm) || 0, plainPath: dual ? plainPathOf(p) : null })
+      const mk = s.mockOut !== false
+      const at = { cm: { w: res.width_cm, h: res.height_cm }, shirt: shirtCss(s), lpi: mockLpi() }
+      const plainPath = dual ? plainPathOf(p) : null
+      const r = await invoke('export_png', { path: p, marginMm: Number(s.marginMm) || 0, plainPath, mock: mk })
       const mb = (b) => (b / 1e6).toFixed(1)
+      const extra = mk ? mockText(await saveMockups([{ ...at, id: r.mock, path: p }, { ...at, id: r.plain?.mock, path: plainPath }])) : ''
       if (r.plain) {
         flash(L(`Tersimpan 2 file (${r.w}×${r.h} px): vintage ${r.path} (${mb(r.bytes)} MB) dan biasa tanpa tekstur ${r.plain.path} (${mb(r.plain.bytes)} MB). Cek: semi-transparan ${r.checks.semi + r.plain.checks.semi}, titik kecil ${r.checks.tiny + r.plain.checks.tiny}.`,
-          `Saved 2 files (${r.w}×${r.h} px): vintage ${r.path} (${mb(r.bytes)} MB) and plain, no texture ${r.plain.path} (${mb(r.plain.bytes)} MB). Check: semi-transparent ${r.checks.semi + r.plain.checks.semi}, tiny dots ${r.checks.tiny + r.plain.checks.tiny}.`))
+          `Saved 2 files (${r.w}×${r.h} px): vintage ${r.path} (${mb(r.bytes)} MB) and plain, no texture ${r.plain.path} (${mb(r.plain.bytes)} MB). Check: semi-transparent ${r.checks.semi + r.plain.checks.semi}, tiny dots ${r.checks.tiny + r.plain.checks.tiny}.`) + extra)
       } else {
-        flash(L(`Tersimpan: ${r.path} (${mb(r.bytes)} MB, ${r.w}×${r.h} px). Cek: semi-transparan ${r.checks.semi}, titik kecil ${r.checks.tiny}.`, `Saved: ${r.path} (${mb(r.bytes)} MB, ${r.w}×${r.h} px). Check: semi-transparent ${r.checks.semi}, tiny dots ${r.checks.tiny}.`))
+        flash(L(`Tersimpan: ${r.path} (${mb(r.bytes)} MB, ${r.w}×${r.h} px). Cek: semi-transparan ${r.checks.semi}, titik kecil ${r.checks.tiny}.`, `Saved: ${r.path} (${mb(r.bytes)} MB, ${r.w}×${r.h} px). Check: semi-transparent ${r.checks.semi}, tiny dots ${r.checks.tiny}.`) + extra)
       }
     } catch (e) {
       setErr(String(e))
@@ -1039,11 +1084,21 @@ export default function App() {
   // ---------------------------------------------------------------- batch export
   // many images, the same settings; background automatic per image, no crop / eraser
   const [batch, setBatch] = useState({ files: [], dir: null, running: false, cur: null, log: [], done: null })
+  // a DTF batch with mockups: the shirt and halftone of its prints; their mockups are made
+  // one after the other while the batch goes on
+  const batchMock = useRef(null)
+  const mockQueue = useRef(Promise.resolve())
+  const markMockups = (i, n) => setBatch((b) => ({ ...b, log: b.log.map((x) => (x.i === i && x.state === 'ok' ? { ...x, mockups: n } : x)) }))
   useEffect(() => {
     const uns = []
     listen('batch-item', (e) => {
       const it = e.payload
       setBatch((b) => ({ ...b, cur: it, log: it.state === 'ok' || it.state === 'gagal' ? [...b.log, it] : b.log }))
+      const bm = batchMock.current
+      if (it.state === 'ok' && it.mock?.length && bm && it.cm) {
+        const items = it.mock.map((id, k) => ({ id, path: it.files[k] || it.files[0], cm: { w: it.cm[0], h: it.cm[1] }, shirt: bm.shirt, lpi: bm.lpi }))
+        mockQueue.current = mockQueue.current.then(() => saveMockups(items)).then((r) => markMockups(it.i, r.saved.length), () => {})
+      }
     }).then((u) => uns.push(u))
     listen('batch-done', (e) => {
       const d = e.payload
@@ -1113,6 +1168,8 @@ export default function App() {
     const fitCm = s.batchFit === 'kotak' ? [Number(s.batchW), Number(s.batchH)] : null
     // a vintage look: the plain films too (from the same separation settings)
     const dual = js.settings.distress.length > 0 && s.dualOut !== false
+    const mk = s.mockOut !== false
+    const look = { shirt: shirtCss(s), lpi: Number(s.sepLpi) || 0 }
     const { files, dir } = batch
     const slash = dir.includes('\\') ? '\\' : '/'
     sepBatchStop.current = false
@@ -1128,9 +1185,13 @@ export default function App() {
         const r = await invoke('sep_batch_one', { path: files[i], job: js, sep, fitCm })
         const base = name.replace(/\.[^.]+$/, '')
         const out = `${dir}${slash}${base}_${r.width_cm.toFixed(0)}x${r.height_cm.toFixed(0)}cm_sablon_${r.films.length}film${dual ? '_vintage' : ''}.png`
-        const w = await invoke('sep_export', { path: out, names: uniqueNames(r.films.map(filmLabel)), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true, out: filmOut(name), plainPath: dual ? plainPathOf(out) : null })
+        const w = await invoke('sep_export', { path: out, names: uniqueNames(r.films.map(filmLabel)), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true, out: filmOut(name), plainPath: dual ? plainPathOf(out) : null, mock: mk })
         ok++
-        it = { i, n, name, state: 'ok', frac: 1, msg: w[0], films: r.films.length }
+        it = { i, n, name, state: 'ok', frac: 1, msg: w.files[0], films: r.films.length }
+        if (mk && w.mock?.length) {
+          const m = await saveMockups(w.mock.map((id, k) => ({ ...look, id, path: k ? plainPathOf(out) : out, cm: { w: r.width_cm, h: r.height_cm } })))
+          it.mockups = m.saved.length
+        }
       } catch (e) {
         failed++
         it = { i, n, name, state: 'gagal', frac: 0, msg: String(e) }
@@ -1149,9 +1210,12 @@ export default function App() {
     const pat = typeof ss.pattern === 'string' ? ss.pattern : 'am'
     const suffix = `_${ss.dpi}dpi_${ss.halftone_area === 0 ? 'tanpa-halftone' : (ss.true_dots ? 'titik-warna-' : '') + (pat === 'am' ? ss.lpi + 'lpi-' + ss.shape : pat)}`
     setBatch((b) => ({ ...b, running: true, cur: null, log: [], done: null }))
+    const mk = s.mockOut !== false
+    batchMock.current = mk ? { shirt: shirtCss(s), lpi: Number(s.lpi) || 0 } : null
     try {
-      // plain: with a vintage texture each image is saved _vintage and _biasa
-      await invoke('batch_export', { paths: batch.files, outDir: batch.dir, job: js, fitCm: s.batchFit === 'kotak' ? [Number(s.batchW), Number(s.batchH)] : null, marginMm: Number(s.marginMm) || 0, suffix, plain: s.dualOut !== false, ai: s.batchAi ? AI_DENOISE[s.aiHalus] ?? 0.5 : null, aiDevice: s.aiDevice })
+      // plain: with a vintage texture each image is saved _vintage and _biasa; mock: each
+      // print also as a mockup
+      await invoke('batch_export', { paths: batch.files, outDir: batch.dir, job: js, fitCm: s.batchFit === 'kotak' ? [Number(s.batchW), Number(s.batchH)] : null, marginMm: Number(s.marginMm) || 0, suffix, plain: s.dualOut !== false, mock: mk, ai: s.batchAi ? AI_DENOISE[s.aiHalus] ?? 0.5 : null, aiDevice: s.aiDevice })
     } catch (e) {
       setBatch((b) => ({ ...b, running: false }))
       flash(String(e))
@@ -2370,6 +2434,10 @@ export default function App() {
   )
   const sectionBody = { gambar: sectionGambar, kaos: sectionKaos, ukuran: sectionUkuran, halftone: sectionHalftone, warna: sectionWarna, tekstur: sectionTekstur }[sablon && sec === 'halftone' ? 'warna' : !sablon && sec === 'warna' ? 'halftone' : sec]
 
+  const mockOutTip = L(
+    'Setiap export juga menyimpan mockup kaos dari hasil cetaknya (dengan tekstur: mockup vintage dan biasa), memakai pengaturan terakhir di Mockup (belum pernah diatur: kaos 3D, depan, ukuran L, di tengah). File: .._mockup_depan.jpg di samping file cetak.',
+    'Every export also saves a shirt mockup of its print (with a texture: a vintage and a plain mockup), with the last Mockup settings (never set: 3D shirt, front, size L, centred). File: .._mockup_front.jpg next to the print file.',
+  )
   const sideDesain = (
     <aside className={sheetOpen ? 'side' : 'side closed'}>
       <button type="button" className="grabber" aria-expanded={sheetOpen} onClick={() => setSheetOpen((o) => !o)}
@@ -2392,6 +2460,10 @@ export default function App() {
             <span>{L('Simpan juga versi biasa (tanpa tekstur)', 'Also save the plain version (no texture)')}</span>
           </label>
         )}
+        <label className="dualout" title={mockOutTip}>
+          <input type="checkbox" checked={s.mockOut !== false} onChange={(e) => set({ mockOut: e.target.checked })} />
+          <span>{L('Simpan juga mockup', 'Also save the mockup')}</span>
+        </label>
         <button className="btn primary wide big" disabled={!canExport || saving} onClick={exportPng} type="button" title={sablon ? L('Simpan film per tinta + simulasi + lembar info, sesuai format di Output film (Ctrl E)', 'Save the films per ink + simulation + info sheet, in the Film output format (Ctrl E)') : L('Simpan PNG siap cetak (Ctrl E)', 'Save the print-ready PNG (Ctrl E)')}>
           <Icon name="download" size={18} /><span>{saving ? L('Menyimpan…', 'Saving…') : (sablon ? L(`Export ${res?.films?.length || ''} film`, `Export ${res?.films?.length || ''} films`) : 'Export PNG') + (dualOut && canExport ? L(' (vintage + biasa)', ' (vintage + plain)') : '')}</span>
         </button>
@@ -2468,6 +2540,10 @@ export default function App() {
             <NumField className="short" value={s.batchH} min={1} max={300} step={0.5} digits={1} onCommit={(v) => set({ batchH: v })} />
           </Row>
         ) : <p className="small">{L('Lebar', 'Width')} {fmt(s.widthCm)} cm · {s.dpi} DPI</p>}
+        <label className="dualout" title={mockOutTip}>
+          <input type="checkbox" checked={s.mockOut !== false} disabled={batch.running} onChange={(e) => set({ mockOut: e.target.checked })} />
+          <span>{L('Simpan juga mockup tiap gambar', 'Also save a mockup of each image')}</span>
+        </label>
         {!sablon && <Row label={L('Perbesar AI', 'AI Upscale')} hint={L(`Gambar dengan resolusi efektif di bawah ${LOW_DPI} DPI diperbesar dulu dengan AI (2× atau 4×), kehalusan seperti di tab Desain → Gambar. Lebih lama, hasil lebih tajam.`, `Images below ${LOW_DPI} effective DPI are upscaled with AI first (2× or 4×), with the AI style of Design → Image. Slower, sharper.`)}>
           <input type="checkbox" checked={s.batchAi} disabled={batch.running} onChange={(e) => set({ batchAi: e.target.checked })} />
         </Row>}
@@ -2493,7 +2569,7 @@ export default function App() {
           <ul className="batchlog">
             {batch.log.map((it) => (
               <li key={it.i} className={it.state === 'ok' ? 'ok' : 'bad'} title={it.msg}>
-                {it.state === 'ok' ? '✓' : '✗'} {it.name}{it.state === 'gagal' ? ` — ${it.msg}` : ` → ${it.msg.split(' + ').map((f) => f.split(/[\\/]/).pop()).join(' + ')}`}
+                {it.state === 'ok' ? '✓' : '✗'} {it.name}{it.state === 'gagal' ? ` — ${it.msg}` : ` → ${it.msg.split(' + ').map((f) => f.split(/[\\/]/).pop()).join(' + ')}${it.mockups ? ` + ${it.mockups} mockup` : ''}`}
               </li>
             ))}
           </ul>

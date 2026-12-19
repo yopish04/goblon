@@ -2,7 +2,9 @@
 // a T-shirt, front or back, at its real size in cm (realistic: rendered from a 3D shirt,
 // kaos3d.js; or drawn here), or on the user's own photo of a blank shirt. The print is
 // moved with the mouse or a finger; on a photo it is also sized (corner, pinch, wheel).
-// Saved as JPG or PNG (desktop: file dialog; web: a download).
+// Saved as JPG or PNG (desktop: file dialog; web: a download). The settings are kept
+// (App.jsx: the config, idb.js: the photo and background picture) and an export can
+// save the mockup of the print it saves (renderMockup).
 import React, { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { save } from '@tauri-apps/plugin-dialog'
@@ -12,18 +14,66 @@ import { L } from './i18n.js'
 import { WEB } from './platform.js'
 import { KAOS_SIZES, PLACES, compose, hexRgb8, kaosScene, kaosShape, photoColour, photoRef, photoScene, placeOf, printLayer, realMaps, realScene } from './mockup.js'
 import { loadKaos3d } from './kaos3d.js'
+import { BG_COLOR, BG_IDS, BG_LIGHTS, BG_TEMPLATES, bgKey, bgOf, bgReady, templateReady } from './mockbg.js'
+import { idbGet, idbSet } from './idb.js'
 
 export const MOCK_DEFAULTS = {
   src: 'kaos', // kaos | foto
   look: 'real', // the shirt: real (rendered 3D shirt) | gambar (drawn)
   side: 'depan', // depan | belakang
   size: 'L',
-  bg: 'terang', // terang | putih | gelap | transparan
+  bg: 'terang', // mockbg.js BG_IDS: a light, a template, warna (bgColor) or gambar (bgImg)
+  bgColor: BG_COLOR,
   fold: 0.8, // folds of the cloth, 0..1
   format: 'jpg', // jpg | png
   at: { depan: { id: 'tengah' }, belakang: { id: 'tengah' } }, // a place preset, or {x, y} cm
   photo: null, // {img, w, h, name, url, id}
+  bgImg: null, // the user's background picture: {img, w, h, name, url, id}
   pp: { cx: 0.5, top: 0.3, w: 0.3 }, // the print on the photo: centre x, top, width (share of the photo)
+}
+
+// ---------------------------------------------------------------- kept settings
+const KEEP = ['src', 'look', 'side', 'size', 'bg', 'bgColor', 'fold', 'format', 'at', 'pp']
+const fin = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi
+const okAt = (side, a) =>
+  !!a && typeof a === 'object' && (typeof a.id === 'string' ? PLACES[side].some((p) => p[0] === a.id) : fin(a.x, -80, 80) && fin(a.y, -20, 120))
+const OK = {
+  src: (v) => v === 'kaos' || v === 'foto',
+  look: (v) => v === 'real' || v === 'gambar',
+  side: (v) => v === 'depan' || v === 'belakang',
+  size: (v) => KAOS_SIZES.some((k) => k[0] === v),
+  bg: (v) => BG_IDS.includes(v),
+  bgColor: (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v),
+  fold: (v) => fin(v, 0, 1),
+  format: (v) => v === 'jpg' || v === 'png',
+  at: (v) => !!v && typeof v === 'object' && okAt('depan', v.depan) && okAt('belakang', v.belakang),
+  pp: (v) => !!v && typeof v === 'object' && fin(v.cx, -1, 2) && fin(v.top, -1, 2) && fin(v.w, 0.03, 1.5),
+}
+
+/** the settings of the studio kept in the config (no pictures: idb.js keeps those) */
+export const pickMock = (m) => Object.fromEntries(KEEP.map((k) => [k, m[k]]))
+
+/** `base` with the valid kept settings applied */
+export function mergeMock(base, saved) {
+  const out = { ...base }
+  if (!saved || typeof saved !== 'object') return out
+  for (const k of KEEP) if (k in saved && OK[k](saved[k])) out[k] = saved[k]
+  return out
+}
+
+/** the settings back to the defaults; the user's photo and background picture stay at
+ *  hand (picked again with one click) */
+export const resetMock = (m) => ({ ...MOCK_DEFAULTS, photo: m.photo, bgImg: m.bgImg })
+
+/** the photo and the background picture kept from an earlier session, into the
+ *  settings (as if picked again) */
+export async function restoreMockFiles(setMock) {
+  for (const [key, field] of [['mock-photo', 'photo'], ['mock-bg', 'bgImg']]) {
+    const v = await idbGet(key)
+    if (!v || !(v.blob instanceof Blob)) continue
+    const ph = await loadPhoto(v.blob).catch(() => null)
+    if (ph) setMock((mk) => (mk[field] ? mk : { ...mk, [field]: { ...ph, name: v.name || '', id: ++photoSeq } }))
+  }
 }
 
 /** quick shirt colours: [hex, Indonesian, English] */
@@ -119,10 +169,10 @@ const blobB64 = (blob) =>
     r.readAsDataURL(blob)
   })
 
-/** the mockup at its export size, as a Blob */
 /** the halftone dot spacing in preview pixels */
 const periodOf = (canvas, pr, lpi) => (lpi > 0 && pr ? (canvas.width / pr.w) * (2.54 / lpi) : 0)
 
+/** the mockup at its export size, as a Blob */
 async function renderFile(m, good, pr, shirt, png, lpi) {
   let sc
   if (m.src === 'foto' && m.photo) {
@@ -133,7 +183,7 @@ async function renderFile(m, good, pr, shirt, png, lpi) {
   } else {
     // the realistic shirt (the drawn one when its maps cannot be loaded)
     const maps = m.look !== 'gambar' ? await loadKaos3d(m.side).catch(() => null) : null
-    const o = { side: m.side, size: m.size, shirt, bg: m.bg, fold: m.fold }
+    const o = { side: m.side, size: m.size, shirt, bg: await bgReady(m), fold: m.fold }
     sc = maps ? realScene(realMaps(maps, EXPORT_KAOS), maps, EXPORT_KAOS, EXPORT_KAOS, o) : kaosScene(EXPORT_KAOS, EXPORT_KAOS, o)
   }
   const rect = rectOf(sc, m, pr)
@@ -150,6 +200,31 @@ async function renderFile(m, good, pr, shirt, png, lpi) {
   return blob
 }
 
+/** the file name of a mockup for the print saved at `path`: name_mockup_depan.jpg */
+export function mockPathOf(path, tag, ext) {
+  const e = /\.[^.\\/]*$/.exec(path)
+  return `${e ? path.slice(0, e.index) : path}_mockup_${tag}.${ext}`
+}
+
+/**
+ * The mockup of a print with the studio's settings `m`, as an export saves it with the
+ * print: `print` = the print as it looks over a shirt of colour `shirt` (hex; the shirt
+ * of the mockup is that colour too), `cm` = its size {w, h} in cm, `lpi` its halftone.
+ * {blob, ext, tag}: tag depan | belakang | foto (for the file name).
+ */
+export async function renderMockup(m, print, shirt, cm, lpi) {
+  const kaos = m.src !== 'foto' || !m.photo
+  const png = m.format === 'png' || (kaos && m.bg === 'transparan')
+  const blob = await renderFile(m, { canvas: print, shirt }, cm, shirt, png, lpi)
+  const tag = kaos ? (m.side === 'depan' ? L('depan', 'front') : L('belakang', 'back')) : L('foto', 'photo')
+  return { blob, ext: png ? 'png' : 'jpg', tag }
+}
+
+/** save a mockup (desktop: at `path`; web: offered as the download named like it) */
+export async function saveMockFile(path, blob) {
+  return WEB ? invoke('save_image', { path, blob }) : invoke('save_image', { path, b64: await blobB64(blob) })
+}
+
 export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMock, onShirt, name, flash, setErr }) {
   const wrap = useRef(null)
   const cv = useRef(null)
@@ -160,6 +235,7 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
   const [info, setInfo] = useState(null) // what the chip says (the place while dragging)
   const [cloth, setCloth] = useState(null) // the photo's cloth colour under the print
   const [real, setReal] = useState({}) // side -> the realistic shirt's maps, or 'fail'
+  const [tplTick, setTplTick] = useState(0) // a background template finished loading
   const live = useRef(null) // the place while dragging: {at} | {pp}
   const gest = useRef(null)
   const pts = useRef(new Map())
@@ -205,6 +281,19 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
     }
   }, [wantReal, mock.side, real])
 
+  // a background template, once loaded, is drawn (meanwhile the light grey)
+  useEffect(() => {
+    if (!BG_TEMPLATES.some((t) => t[0] === mock.bg)) return undefined
+    let on = true
+    templateReady(mock.bg).then(
+      () => on && setTplTick((t) => t + 1),
+      () => {},
+    )
+    return () => {
+      on = false
+    }
+  }, [mock.bg])
+
   // ---------------------------------------------------------------- drawing
   const draw = () => {
     raf.current = 0
@@ -227,8 +316,8 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
     const sk = foto
       ? `foto|${W}x${H}|${m.photo.id}|${m.fold}`
       : maps
-        ? `real|${W}x${H}|${m.side}|${m.size}|${sh}|${m.bg}`
-        : `kaos|${W}x${H}|${m.side}|${m.size}|${sh}|${m.bg}|${m.fold}`
+        ? `real|${W}x${H}|${m.side}|${m.size}|${sh}|${bgKey(m)}`
+        : `kaos|${W}x${H}|${m.side}|${m.size}|${sh}|${bgKey(m)}|${m.fold}`
     if (K.sk !== sk) {
       if (maps) {
         // the maps at the view's size: made again only for another side or view size
@@ -239,9 +328,9 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
           K.rm = realMaps(maps, n)
           K.rmKey = rk
         }
-        K.sc = realScene(K.rm, maps, W, H, { side: m.side, size: m.size, shirt: sh, bg: m.bg })
+        K.sc = realScene(K.rm, maps, W, H, { side: m.side, size: m.size, shirt: sh, bg: bgOf(m) })
       } else {
-        K.sc = foto ? photoScene(m.photo.img, W, H, { fold: m.fold }) : kaosScene(W, H, { side: m.side, size: m.size, shirt: sh, bg: m.bg, fold: m.fold })
+        K.sc = foto ? photoScene(m.photo.img, W, H, { fold: m.fold }) : kaosScene(W, H, { side: m.side, size: m.size, shirt: sh, bg: bgOf(m), fold: m.fold })
       }
       K.sk = sk
       K.refKey = null
@@ -313,7 +402,7 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
   const redraw = () => {
     if (!raf.current) raf.current = requestAnimationFrame(draw)
   }
-  useEffect(redraw, [mock, shirt, good, res, box, hover, lpi, real])
+  useEffect(redraw, [mock, shirt, good, res, box, hover, lpi, real, tplTick])
   useEffect(() => () => cancelAnimationFrame(raf.current), [])
 
   // ---------------------------------------------------------------- moving / sizing the print
@@ -422,7 +511,9 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
   }, [])
 
   // ---------------------------------------------------------------- photo, save
-  const pickPhoto = () => {
+  // a picture of the user: the shirt photo (field photo, src foto) or the background
+  // (field bgImg, bg gambar); kept for the next session (idb.js)
+  const pickImage = (field) => {
     const input = document.createElement('input')
     input.type = 'file'
     input.accept = 'image/*'
@@ -433,21 +524,34 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
       input.remove()
       if (!f) return
       loadPhoto(f).then((ph) => {
-        if (!ph) return setErr(L('Foto ini tidak bisa dibuka. Pakai JPG atau PNG.', 'This photo cannot be opened. Use a JPG or PNG.'))
+        if (!ph) return setErr(L('Gambar ini tidak bisa dibuka. Pakai JPG atau PNG.', 'This picture cannot be opened. Use a JPG or PNG.'))
+        idbSet(field === 'photo' ? 'mock-photo' : 'mock-bg', { blob: f, name: f.name })
         setMock((mk) => {
-          if (mk.photo?.url) URL.revokeObjectURL(mk.photo.url)
-          return { ...mk, src: 'foto', photo: { ...ph, name: f.name, id: ++photoSeq } }
+          if (mk[field]?.url) URL.revokeObjectURL(mk[field].url)
+          const pick = field === 'photo' ? { src: 'foto' } : { bg: 'gambar' }
+          return { ...mk, ...pick, [field]: { ...ph, name: f.name, id: ++photoSeq } }
         })
       })
     })
     document.body.appendChild(input)
     input.click()
   }
+  const pickPhoto = () => pickImage('photo')
+  const setBg = (v) => {
+    if (v === 'gambar' && !mock.bgImg) pickImage('bgImg')
+    else setMock((mk) => ({ ...mk, bg: v }))
+  }
   const setSrc = (v) => {
     if (v === 'foto' && !mock.photo) pickPhoto()
     else setMock((mk) => ({ ...mk, src: v }))
   }
   const png = mock.format === 'png' || (kaos && mock.bg === 'transparan')
+  const latarName = (() => {
+    const b = [...BG_LIGHTS, ...BG_TEMPLATES].find((x) => x[0] === mock.bg)
+    if (b) return L(b[1], b[2])
+    return mock.bg === 'warna' ? `${L('warna', 'colour')} ${mock.bgColor}` : L('gambar sendiri', 'own picture')
+  })()
+  const isDefault = JSON.stringify(pickMock(mock)) === JSON.stringify(pickMock(MOCK_DEFAULTS))
   const saveIt = async () => {
     if (!good || !pr) return
     const ext = png ? 'png' : 'jpg'
@@ -459,7 +563,7 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
     try {
       await new Promise((r) => setTimeout(r, 40)) // the button shows "saving" first
       const blob = await renderFile(mock, good, pr, shirt, png, lpi)
-      const out = WEB ? await invoke('save_image', { path: p, blob }) : await invoke('save_image', { path: p, b64: await blobB64(blob) })
+      const out = await saveMockFile(p, blob)
       flash(L(`Mockup tersimpan: ${out || p}`, `Mockup saved: ${out || p}`))
     } catch (e) {
       setErr(String(e?.message || e))
@@ -528,14 +632,36 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
             </div>
           </>)}
           {kaos && (<>
-            <p className="menuhead">{L('Latar', 'Background')}</p>
-            <div className="menuseg">
-              <Seg value={mock.bg} onChange={(v) => setMock((mk) => ({ ...mk, bg: v }))} options={[['terang', L('Abu-abu', 'Grey')], ['putih', L('Putih', 'White')], ['gelap', L('Gelap', 'Dark')], ['transparan', L('Transparan', 'None')]]} />
+            <p className="menuhead">{L('Latar', 'Background')} · {latarName}</p>
+            <div className="bgpick" role="group" aria-label={L('Latar', 'Background')}>
+              {BG_LIGHTS.map(([id, idn, en, css]) => (
+                <button key={id} type="button" className={mock.bg === id ? 'bgsw on' : 'bgsw'} style={{ background: css }} title={L(idn, en)} aria-label={L(idn, en)} aria-pressed={mock.bg === id} onClick={() => setBg(id)} />
+              ))}
+              {BG_TEMPLATES.map(([id, idn, en, url]) => (
+                <button key={id} type="button" className={mock.bg === id ? 'bgsw on' : 'bgsw'} style={{ backgroundImage: `url("${url}")` }} title={L(idn, en)} aria-label={L(idn, en)} aria-pressed={mock.bg === id} onClick={() => setBg(id)} />
+              ))}
+            </div>
+            <div className="bgrow">
+              <label className={mock.bg === 'warna' ? 'bgcol on' : 'bgcol'} title={L('Latar satu warna pilihan sendiri', 'A plain background in a colour of your choice')}>
+                <input type="color" value={mock.bgColor} onClick={() => mock.bg !== 'warna' && setBg('warna')} onChange={(e) => setMock((mk) => ({ ...mk, bg: 'warna', bgColor: e.target.value }))} />
+                <span>{L('Warna', 'Colour')}</span>
+              </label>
+              <button type="button" className={mock.bg === 'gambar' ? 'btn bgimg on' : 'btn bgimg'} title={L('Foto atau gambar Anda sendiri sebagai latar (meja, lantai, kain…)', 'Your own photo or picture as the background (a table, floor, cloth…)')}
+                onClick={() => (mock.bgImg && mock.bg !== 'gambar' ? setBg('gambar') : pickImage('bgImg'))}>
+                {mock.bgImg?.url ? <span className="bgthumb" style={{ backgroundImage: `url("${mock.bgImg.url}")` }} /> : <Icon name="image" />}
+                <span>{mock.bgImg && mock.bg === 'gambar' ? L('Ganti gambar…', 'Other picture…') : mock.bgImg ? L('Gambar sendiri', 'Own picture') : L('Gambar sendiri…', 'Own picture…')}</span>
+              </button>
             </div>
           </>)}
           <p className="menuhead">{L('Simpan sebagai', 'Save as')}</p>
           <div className="menuseg">
             <Seg value={png ? 'png' : 'jpg'} onChange={(v) => setMock((mk) => ({ ...mk, format: v, bg: v === 'jpg' && mk.bg === 'transparan' ? 'terang' : mk.bg }))} options={[['jpg', 'JPG'], ['png', 'PNG']]} />
+          </div>
+          <div className="menuseg">
+            <button type="button" className="btn" data-close disabled={isDefault} onClick={() => setMock(resetMock)}
+              title={L('Semua pengaturan mockup kembali ke bawaan: kaos 3D, depan, ukuran L, di tengah, latar abu-abu terang, JPG. Pengaturan Anda dipakai juga untuk mockup yang ikut tersimpan saat export.', 'Every mockup setting back to the default: 3D shirt, front, size L, centred, light grey background, JPG. Your settings are also used for the mockup saved with an export.')}>
+              <Icon name="reset" /><span>{L('Kembali ke bawaan', 'Back to defaults')}</span>
+            </button>
           </div>
           <p className="menunote wrap">{kaos
             ? (wantReal

@@ -227,6 +227,19 @@ function call(cmd, args = {}, transfer = []) {
   })
 }
 
+// ---------------------------------------------------------------- prints for mockups
+// an export with `mock` keeps the prints it saved (as they look over the shirt: the
+// engine's overview) for the page to make their mockups; each is taken once (mock_print)
+const mockPrints = new Map() // id -> overview (ArrayBuffer)
+let mockSeq = 0
+function keepMock(buf) {
+  if (!buf || buf.byteLength <= 16) return null
+  const id = ++mockSeq
+  mockPrints.set(id, buf)
+  while (mockPrints.size > 6) mockPrints.delete(mockPrints.keys().next().value)
+  return id
+}
+
 // the engine commands of the desktop app that run in the worker as they are
 const ENGINE = new Set(['overview', 'tile', 'sep_overview', 'sep_tile', 'pattern_swatches', 'grain_swatches', 'textures', 'texture_file', 'min_dot_info', 'source_name'])
 
@@ -261,19 +274,23 @@ export async function invoke(cmd, args = {}) {
       const name = nameOf(args.path)
       const marginMm = Number(args.marginMm) || 0
       const r = await call('export_png', { marginMm })
+      const mock = args.mock ? keepMock(await call('overview', { kind: 'result' })) : null
       // the plain print renders while the viewer saves the first file
       const plainNext = args.plainPath ? call('export_plain_png', { marginMm }) : null
       if (!(await offer(r.png, name))) {
         await plainNext?.catch(() => null)
+        if (mock) mockPrints.delete(mock)
         throw notSaved()
       }
       let plain = null
       const p = plainNext && (await plainNext)
       if (p) {
         const pname = nameOf(args.plainPath)
-        if (await offer(p.png, pname)) plain = { path: pname, bytes: p.png.byteLength, checks: p.checks }
+        if (await offer(p.png, pname)) {
+          plain = { path: pname, bytes: p.png.byteLength, checks: p.checks, mock: args.mock ? keepMock(await call('overview', { kind: 'plain' })) : null }
+        }
       }
-      return { path: name, bytes: r.png.byteLength, w: r.w, h: r.h, checks: r.checks, plain }
+      return { path: name, bytes: r.png.byteLength, w: r.w, h: r.h, checks: r.checks, plain, mock }
     }
     case 'sep_export': {
       const baseOf = (path) => nameOf(path).replace(/\.(png|zip|pdf|psd)$/i, '')
@@ -289,8 +306,25 @@ export async function invoke(cmd, args = {}) {
         await plainNext?.catch(() => null)
         throw notSaved()
       }
-      for (const f of plainNext ? await plainNext : []) if (await offer(f.data, f.name)) saved.push(f.name)
-      return saved
+      // the simulated prints for their mockups: [vintage (or the only one), plain], an
+      // entry null when that print has none
+      const keep = async (kind) => (args.mock ? keepMock(await call('sep_overview', { kind })) : null)
+      const mock = [await keep('sep')]
+      let plainSaved = 0
+      for (const f of plainNext ? await plainNext : []) {
+        if (await offer(f.data, f.name)) {
+          saved.push(f.name)
+          plainSaved++
+        }
+      }
+      if (plainSaved) mock.push(await keep('plain'))
+      return { files: saved, mock }
+    }
+    case 'mock_print': {
+      const b = mockPrints.get(args.id)
+      if (!b) throw T('Gambar cetak untuk mockup sudah tidak ada.', 'The print for the mockup is gone.')
+      mockPrints.delete(args.id)
+      return b
     }
     case 'save_image': {
       // a picture made in the page (the mockup): {path: dl:<name>, blob}

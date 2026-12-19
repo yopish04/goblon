@@ -143,6 +143,7 @@ export const DEFAULTS = {
   grainAmt: 20, // % of the print worn by the grain
   grainMode: 'lubang', // lubang (holes) | campur (holes + fade) | pudar (fade)
   dualOut: true, // a print with texture: export the plain print (_biasa) with the vintage one
+  mockOut: true, // an export also saves the mockup of each print (the mockup studio's settings)
   batchFit: 'lebar', // export banyak: lebar = width above, kotak = fit inside batchW x batchH cm
   batchW: 30,
   batchH: 40,
@@ -324,6 +325,9 @@ export const IMAGE_KEYS = ['crop', 'erase', 'rotate', 'mirror', 'bgTolerance', '
 // the print type is not part of a look (a preset never switches DTF / sablon); projects keep it
 export const LOOK_KEYS = Object.keys(DEFAULTS).filter((k) => !IMAGE_KEYS.includes(k) && k !== 'printMode')
 export const PROJECT_KEYS = Object.keys(DEFAULTS)
+/** what an export saves besides the print: not part of an own preset */
+export const OUTPUT_KEYS = ['dualOut', 'mockOut']
+export const PRESET_KEYS = LOOK_KEYS.filter((k) => !OUTPUT_KEYS.includes(k))
 
 const ENUMS = {
   shirtType: ['hitam', 'putih', 'warna'],

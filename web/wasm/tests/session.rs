@@ -294,6 +294,7 @@ fn one_export_gives_the_vintage_and_the_plain_print() {
     render_all(&mut s);
     assert!(s.has_texture());
     assert!(s.export_plain_info(0.0).is_err(), "no plain print made yet");
+    assert_eq!(s.overview("plain").unwrap().len(), 16, "no plain print for a mockup yet");
     for margin in [0.0, 3.0] {
         let worn = s.export_png(margin).unwrap();
         let plain = s.export_plain_png(margin).unwrap();
@@ -311,6 +312,16 @@ fn one_export_gives_the_vintage_and_the_plain_print() {
     }
     // the vintage render itself is untouched by the plain export
     assert!(s.export_png(0.0).unwrap() == desktop_png(&image, &vj, 0.0));
+    // the plain print for its mockup = the result overview of the job without texture
+    let mut q = Session::new();
+    q.open_image(&image, "foto.png").unwrap();
+    q.process(&serde_json::to_string(&plain_job).unwrap()).unwrap();
+    render_all(&mut q);
+    let (pv, qv, wv) = (s.overview("plain").unwrap(), q.overview("result").unwrap(), s.overview("result").unwrap());
+    assert_eq!((head(&pv).0, head(&pv).1, head(&pv).3), (head(&qv).0, head(&qv).1, head(&qv).3));
+    assert!(head(&pv).3 > 0, "complete");
+    assert!(pv[16..] == qv[16..], "the plain mockup print differs");
+    assert!(wv[16..] != pv[16..], "the vintage one shows the grain");
 }
 
 #[test]
@@ -341,7 +352,13 @@ fn sablon_vintage_and_plain_films() {
     assert_eq!(rv["films"].as_array().unwrap().len(), n, "the same films");
     assert!(s.sep_has_texture());
     let worn = unzip(&bundle(&s.sep_export("foto_vintage", &names, 12.0, &out).unwrap())[0].1);
+    assert_eq!(s.sep_overview("plain").unwrap().len(), 16, "no plain films for a mockup yet");
     let plain_files = bundle(&s.sep_export_plain("foto_biasa", &names, 12.0, &out).unwrap());
+    // their simulated print for the mockup = that of the separation without texture
+    let (pv, av) = (s.sep_overview("plain").unwrap(), p.sep_overview("sep").unwrap());
+    assert_eq!((head(&pv).0, head(&pv).1), (head(&av).0, head(&av).1));
+    assert!(pv[16..] == av[16..], "the plain mockup print differs");
+    assert!(s.sep_overview("sep").unwrap()[16..] != pv[16..], "the vintage one shows the grain");
     assert_eq!(plain_files[0].0, "foto_biasa.zip");
     let plain = unzip(&plain_files[0].1);
     assert_eq!(plain.len(), n + 3, "print + films + info PDF + info text");

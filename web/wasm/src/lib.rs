@@ -580,6 +580,10 @@ pub struct Session {
     textures: OnceCell<String>,
     /// checks of the last plain print (`export_plain_png`): its render generation and checks
     plain_checks: Option<(u32, io::Checks)>,
+    /// the last plain print as it looks over the shirt (overview "plain" / sep_overview
+    /// "plain", for its mockup): generation, RGBA8, w, h
+    plain_ov: Option<(u32, Vec<u8>, usize, usize)>,
+    sep_plain_ov: Option<(u32, Vec<u8>, usize, usize)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -791,8 +795,15 @@ impl Session {
         serde_json::Value::Array(events).to_string()
     }
 
-    /// overview image: kind = orig | source | result | text (the "Lindungi teks" areas)
+    /// overview image: kind = orig | source | result | text (the "Lindungi teks" areas) |
+    /// plain (the last plain print, `export_plain_png`)
     pub fn overview(&self, kind: &str) -> Result<Vec<u8>, String> {
+        if kind == "plain" {
+            return Ok(match (&self.plain_ov, &self.job) {
+                (Some((g, px, w, h)), Some(rj)) if *g == rj.gen => raw(*w, *h, *g, true, px),
+                _ => empty(),
+            });
+        }
         if kind == "orig" {
             let src = self.source()?;
             let (w, h) = src.ov_wh;
@@ -887,9 +898,16 @@ impl Session {
         }
         let plan = rj.plan.with_settings(distress::plain(&rj.plan.settings));
         let (gen, dpi) = (rj.gen, rj.dpi);
-        let (packed, checks) = studiozea_engine::band::render_packed(&plan, BAND_PX, |_, _, _| true).ok_or_else(cancelled)?;
+        // its overview too, for a mockup of the plain print
+        let mut ov = Overview::new(plan.w, plan.h, OVERVIEW_MAX);
+        let (packed, checks) = studiozea_engine::band::render_packed(&plan, BAND_PX, |y0, _, o| {
+            ov.add_rows(y0, o);
+            true
+        })
+        .ok_or_else(cancelled)?;
         let png = io::png_packed_margin(&packed, &checks, dpi, io::margin_px(margin_mm, dpi)).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
         self.plain_checks = Some((gen, checks));
+        self.plain_ov = Some((gen, ov.rgba(sablon::shirt_rgb(&plan.settings.shirt)), ov.w, ov.h));
         Ok(png)
     }
 
@@ -973,11 +991,16 @@ impl Session {
     }
 
     /// overview of a separation: kind = sep (simulated print) | source | sepv:1011.. (the
-    /// print of some films) | film0, film1, ...
+    /// print of some films) | film0, film1, ... | plain (the simulated print of the last
+    /// plain films, `sep_export_plain`)
     pub fn sep_overview(&self, kind: &str) -> Result<Vec<u8>, String> {
         let Some(sj) = self.sep.as_ref() else { return Ok(empty()) };
         let (f, ow, oh) = overview_size(sj.plan.w, sj.plan.h);
         match kind {
+            "plain" => Ok(match &self.sep_plain_ov {
+                Some((g, px, w, h)) if *g == sj.gen => raw(*w, *h, *g, true, px),
+                _ => empty(),
+            }),
             "sep" => {
                 let (ref px, w, h) = sj.preview_overview;
                 Ok(raw(w, h, sj.gen, true, px))
@@ -1027,7 +1050,7 @@ impl Session {
     /// downloads, so separate files come as one ZIP. Returns the files as
     /// [u32 count] then per file [u32 name bytes][name][u32 data bytes][data]
     pub fn sep_export(&self, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<Vec<u8>, String> {
-        self.sep_export_of(false, base, names, margin_mm, out)
+        Ok(self.sep_export_of(false, base, names, margin_mm, out)?.0)
     }
 
     /// the separation has texture layers (vintage): plain films can be exported too
@@ -1037,25 +1060,33 @@ impl Session {
 
     /// `sep_export` of the plain ("biasa") films of a vintage separation: the same
     /// design, size, inks and separation settings without the texture layers, made now
-    pub fn sep_export_plain(&self, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<Vec<u8>, String> {
-        self.sep_export_of(true, base, names, margin_mm, out)
+    pub fn sep_export_plain(&mut self, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<Vec<u8>, String> {
+        let (files, ov) = self.sep_export_of(true, base, names, margin_mm, out)?;
+        self.sep_plain_ov = ov;
+        Ok(files)
     }
 }
 
 impl Session {
-    fn sep_export_of(&self, plain: bool, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<Vec<u8>, String> {
+    /// the files (see `sep_export`) and, for the plain films, their simulated print as it
+    /// looks over the shirt (for a mockup)
+    #[allow(clippy::type_complexity)]
+    fn sep_export_of(&self, plain: bool, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<(Vec<u8>, Option<(u32, Vec<u8>, usize, usize)>), String> {
         let sj = self.sep_job()?;
         if !(margin_mm.is_finite() && (0.0..=50.0).contains(&margin_mm)) {
             return Err(tr!("Margin film harus 0 sampai 50 mm", "Film margin must be 0–50 mm"));
         }
         let names: Vec<String> = serde_json::from_str(names).map_err(|e| e.to_string())?;
         let out: FilmOut = if out.trim().is_empty() { FilmOut::default() } else { serde_json::from_str(out).map_err(|e| e.to_string())? };
+        let mut ov = None;
         let files = if plain {
             if !distress::any_active(&sj.plan.settings) {
                 return Err(tr!("Tidak ada tekstur: filmnya sudah biasa", "No texture: the films are already plain"));
             }
             let p = sep_plain(sj);
             let names = plain_names(&p.films, &sj.films, &names);
+            let (f, ow, oh) = overview_size(p.plan.w, p.plan.h);
+            ov = Some((sj.gen, box_light(&p.preview.px, p.preview.w, p.preview.h, 0, 0, ow, oh, f, p.shirt), ow, oh));
             write_sep(&p, base, &names, margin_mm, &out, now_ms())?
         } else {
             write_sep(sj, base, &names, margin_mm, &out, now_ms())?
@@ -1068,7 +1099,7 @@ impl Session {
             v.extend_from_slice(&(data.len() as u32).to_le_bytes());
             v.extend_from_slice(data);
         }
-        Ok(v)
+        Ok((v, ov))
     }
 }
 

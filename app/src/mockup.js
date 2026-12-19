@@ -527,12 +527,38 @@ function bend(grid, gw, gh, gs, dmax) {
   return { bx, by }
 }
 
-/** the table / backdrop: a soft radial light, or nothing (transparent) */
+/** the table / backdrop (mockbg.js bgOf): a soft radial light ('terang' | 'putih' |
+ *  'gelap'), nothing ('transparan'), a colour ({color}) or a picture ({img, light}:
+ *  cover-fitted, centred; light: the studio's soft fall-off of the light over it).
+ *  dark: shadows on it are drawn stronger */
 function backdrop(W, H, bg) {
   const canvas = document.createElement('canvas')
   canvas.width = W
   canvas.height = H
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (bg && typeof bg === 'object') {
+    if (bg.img) {
+      const iw = bg.img.naturalWidth || bg.img.width
+      const ih = bg.img.naturalHeight || bg.img.height
+      const s = Math.max(W / iw, H / ih)
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(bg.img, (W - iw * s) / 2, (H - ih * s) / 2, iw * s, ih * s)
+      if (bg.light) {
+        const gr = ctx.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.5, Math.max(W, H) * 0.75)
+        gr.addColorStop(0, '#ffffff')
+        gr.addColorStop(1, '#dedede')
+        ctx.globalCompositeOperation = 'multiply'
+        ctx.fillStyle = gr
+        ctx.fillRect(0, 0, W, H)
+        ctx.globalCompositeOperation = 'source-over'
+      }
+    } else {
+      ctx.fillStyle = bg.color || '#e8e6e1'
+      ctx.fillRect(0, 0, W, H)
+    }
+    return { canvas, ctx, dark: !!bg.dark }
+  }
   const BG = { terang: ['#f3f2ef', '#dcd9d4'], putih: ['#ffffff', '#efefef'], gelap: ['#3a3a3d', '#1c1c1e'] }[bg]
   if (BG) {
     const gr = ctx.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.5, Math.max(W, H) * 0.75)
@@ -541,7 +567,7 @@ function backdrop(W, H, bg) {
     ctx.fillStyle = gr
     ctx.fillRect(0, 0, W, H)
   }
-  return { canvas, ctx }
+  return { canvas, ctx, dark: bg === 'gelap' }
 }
 
 /** the shirt colour as cloth (linear): black cloth is never #000 in a photo */
@@ -554,7 +580,7 @@ function fabric(hex) {
 /**
  * The drawn shirt for a canvas of W x H px: everything that does not depend on the
  * print, made once (cached by the caller) and reused while the print moves.
- * o: {side, size, shirt (hex), bg ('terang'|'putih'|'gelap'|'transparan'), fold (0..1)}
+ * o: {side, size, shirt (hex), bg (mockbg.js bgOf: a light's name, {color} or {img}), fold (0..1)}
  */
 export function kaosScene(W, H, o) {
   const S = kaosShape(o.size)
@@ -563,10 +589,10 @@ export function kaosScene(W, H, o) {
   const m = { k, ox: W / 2 - (box.x0 + box.side / 2) * k, oy: H / 2 - (box.y0 + box.side / 2) * k }
   const n = W * H
   // background with the shirt's soft shadow
-  const { canvas: bgc, ctx: b } = backdrop(W, H, o.bg)
+  const { canvas: bgc, ctx: b, dark } = backdrop(W, H, o.bg)
   const det = detailLayer(S, o.side, m, W, H)
   b.save()
-  b.shadowColor = o.bg === 'gelap' ? 'rgba(0,0,0,0.55)' : 'rgba(0,0,0,0.28)'
+  b.shadowColor = dark ? 'rgba(0,0,0,0.55)' : 'rgba(0,0,0,0.28)'
   b.shadowBlur = 2.2 * k
   b.shadowOffsetY = 0.7 * k
   b.fillStyle = o.shirt

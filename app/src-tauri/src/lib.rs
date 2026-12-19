@@ -839,6 +839,8 @@ struct Exported {
     checks: io::Checks,
     /// the plain print saved next to a vintage one (`plain_path`)
     plain: Option<PlainExported>,
+    /// the print for the mockup saved with it (`mock_print`), when asked for
+    mock: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -846,21 +848,85 @@ struct PlainExported {
     path: String,
     bytes: u64,
     checks: io::Checks,
+    mock: Option<u32>,
+}
+
+// ---------------------------------------------------------------- prints for mockups
+// An export can save a mockup too (made in the page from the print as it looks over
+// the shirt, the overview): the overviews of what was saved wait here, each taken once
+// by `mock_print`. A few at most: a batch waits for the page to take them.
+struct MockPrint {
+    id: u32,
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
+static MOCK_PRINTS: Mutex<std::collections::VecDeque<MockPrint>> = Mutex::new(std::collections::VecDeque::new());
+static MOCK_SEQ: AtomicU32 = AtomicU32::new(0);
+const MOCK_KEEP: usize = 6;
+const MOCK_WAIT_S: u64 = 60;
+/// a wait for the page ran out (it takes no prints: reloaded, busy elsewhere): no more
+/// waiting until it takes one again
+static MOCK_UNTAKEN: AtomicBool = AtomicBool::new(false);
+
+/// keep a print for a mockup (RGBA8 over the shirt, w x h); its id. With `wait`, while
+/// MOCK_KEEP are waiting already, wait for the page to take one (up to a minute, until
+/// `stop`; not again once a wait ran out, until the page takes one), else the oldest goes.
+fn stash_mock(w: usize, h: usize, px: Vec<u8>, wait: Option<&AtomicBool>) -> u32 {
+    if let Some(stop) = wait {
+        let t0 = Instant::now();
+        while !MOCK_UNTAKEN.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) && MOCK_PRINTS.lock().unwrap_or_else(|e| e.into_inner()).len() >= MOCK_KEEP {
+            if t0.elapsed().as_secs() >= MOCK_WAIT_S {
+                MOCK_UNTAKEN.store(true, Ordering::Release);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let id = MOCK_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut q = MOCK_PRINTS.lock().unwrap_or_else(|e| e.into_inner());
+    while q.len() >= MOCK_KEEP {
+        q.pop_front();
+    }
+    q.push_back(MockPrint { id, w, h, px });
+    id
+}
+
+/// the print kept for a mockup (`stash_mock`), as an overview image; taken out
+#[tauri::command]
+fn mock_print(id: u32) -> Result<tauri::ipc::Response, String> {
+    MOCK_UNTAKEN.store(false, Ordering::Release);
+    let mut q = MOCK_PRINTS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = q.iter().position(|m| m.id == id).ok_or_else(|| tr!("Gambar cetak untuk mockup sudah tidak ada", "The print for the mockup is gone"))?;
+    let m = q.remove(i).ok_or("mock")?;
+    Ok(raw(m.w, m.h, 0, true, &m.px))
+}
+
+/// the print as it looks over the shirt (sRGB 0..1) for a mockup, from its overview
+fn mock_of(ov: &Overview, shirt: [f32; 3], wait: Option<&AtomicBool>) -> u32 {
+    stash_mock(ov.w, ov.h, ov.rgba(shirt), wait)
 }
 
 /// the plain ("biasa") print of a vintage plan: the same design and size without the
-/// texture layers, rendered band by band; None when `go` says stop
-fn render_plain(plan: &Plan, mut go: impl FnMut(f64) -> bool) -> Option<(Packed, io::Checks)> {
+/// texture layers, rendered band by band (each band also into `ov`, for a mockup);
+/// None when `go` says stop
+fn render_plain(plan: &Plan, mut ov: Option<&mut Overview>, mut go: impl FnMut(f64) -> bool) -> Option<(Packed, io::Checks)> {
     let plain = plan.with_settings(distress::plain(&plan.settings));
     let h = plain.h.max(1) as f64;
-    studiozea_engine::band::render_packed(&plain, BAND_PX, |_, y1, _| go(y1 as f64 / h))
+    studiozea_engine::band::render_packed(&plain, BAND_PX, |y0, y1, o| {
+        if let Some(ov) = ov.as_deref_mut() {
+            ov.add_rows(y0, o);
+        }
+        go(y1 as f64 / h)
+    })
 }
 
 /// Save the finished print as PNG at `path`. With `plain_path` and a job with texture
 /// layers (vintage), the same print without them is rendered and saved there too: one
 /// export, a plain and a vintage file.
+/// With `mock`, the prints saved are also kept for mockups (`Exported.mock`, `mock_print`).
 #[tauri::command]
-async fn export_png(path: String, margin_mm: Option<f64>, plain_path: Option<String>, state: State<'_>) -> Result<Exported, String> {
+async fn export_png(path: String, margin_mm: Option<f64>, plain_path: Option<String>, mock: Option<bool>, state: State<'_>) -> Result<Exported, String> {
     let margin_mm = margin_mm.unwrap_or(0.0);
     if !(margin_mm.is_finite() && (0.0..=100.0).contains(&margin_mm)) {
         return Err(tr!("Margin harus 0 sampai 100 mm", "Margin must be 0–100 mm"));
@@ -870,11 +936,13 @@ async fn export_png(path: String, margin_mm: Option<f64>, plain_path: Option<Str
     if plain_path.as_ref().is_some_and(|p| std::path::Path::new(p) == std::path::Path::new(&path)) {
         return Err(tr!("Nama file biasa dan vintage harus berbeda", "The plain and vintage files need different names"));
     }
+    let mock = mock == Some(true);
     let pb = PathBuf::from(&path);
     let pb2 = pb.clone();
     let rj2 = rj.clone();
     let plain2 = plain_path.clone();
-    let (checks, plain_checks) = tauri::async_runtime::spawn_blocking(move || -> Result<(io::Checks, Option<io::Checks>), String> {
+    type Done = (io::Checks, Option<u32>, Option<(io::Checks, Option<u32>)>);
+    let (checks, main_mock, plain_done) = tauri::async_runtime::spawn_blocking(move || -> Result<Done, String> {
         // wait for the render to finish
         let mut g = rj2.done.lock().unwrap();
         while g.is_none() {
@@ -890,13 +958,16 @@ async fn export_png(path: String, margin_mm: Option<f64>, plain_path: Option<Str
             let p = rj2.packed.read().unwrap();
             io::save_png_packed_margin(&p, &checks, rj2.dpi, &pb2, pad).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
         }
-        let Some(pp) = plain2 else { return Ok((checks, None)) };
+        let shirt = sablon::shirt_rgb(&rj2.plan.settings.shirt);
+        let main_mock = mock.then(|| mock_of(&rj2.overview.lock().unwrap(), shirt, None));
+        let Some(pp) = plain2 else { return Ok((checks, main_mock, None)) };
         // one render at a time with the viewer's (memory)
         let _one = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (packed, pc) = render_plain(&rj2.plan, |_| !rj2.cancel.load(Ordering::Acquire))
+        let mut ov = mock.then(|| Overview::new(rj2.plan.w, rj2.plan.h, OVERVIEW_MAX));
+        let (packed, pc) = render_plain(&rj2.plan, ov.as_mut(), |_| !rj2.cancel.load(Ordering::Acquire))
             .ok_or_else(|| tr!("Render dibatalkan (pengaturan berubah). Coba export lagi.", "Render cancelled (settings changed). Try the export again."))?;
         io::save_png_packed_margin(&packed, &pc, rj2.dpi, &PathBuf::from(&pp), pad).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
-        Ok((checks, Some(pc)))
+        Ok((checks, main_mock, Some((pc, ov.map(|o| mock_of(&o, shirt, None))))))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -906,11 +977,13 @@ async fn export_png(path: String, margin_mm: Option<f64>, plain_path: Option<Str
         w: rj.plan.w + 2 * io::margin_px(margin_mm, rj.dpi),
         h: rj.plan.h + 2 * io::margin_px(margin_mm, rj.dpi),
         checks,
-        plain: plain_path.zip(plain_checks).map(|(p, checks)| PlainExported {
+        plain: plain_path.zip(plain_done).map(|(p, (checks, mock))| PlainExported {
             bytes: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
             path: p,
             checks,
+            mock,
         }),
+        mock: main_mock,
     })
 }
 
@@ -929,6 +1002,18 @@ struct BatchItem {
     state: &'static str,
     frac: f64,
     msg: String,
+    /// "ok": the files saved (vintage first), the prints kept for their mockups (same
+    /// order, `mock_print`) and the print size in cm
+    files: Vec<String>,
+    mock: Vec<u32>,
+    cm: Option<[f64; 2]>,
+}
+
+/// what `batch_one` saved
+struct BatchOut {
+    files: Vec<PathBuf>,
+    mock: Vec<u32>,
+    cm: [f64; 2],
 }
 
 #[derive(Clone, Serialize)]
@@ -967,8 +1052,8 @@ fn ai_factor(src_w: usize, width_cm: f64, dpi: f64) -> Option<upscale::Scale> {
 /// one image of a batch: open, prepare (automatic background, no crop / eraser), size
 /// (fixed width or fit in a box), optionally AI upscale a low-resolution source first,
 /// render band by band, save. With `plain` and texture layers in the job, the print is
-/// saved twice: `.._vintage` and, without the textures, `.._biasa`. Returns the output
-/// paths.
+/// saved twice: `.._vintage` and, without the textures, `.._biasa`. With `mock` each
+/// print saved is also kept for its mockup. Returns what was saved.
 #[allow(clippy::too_many_arguments)]
 fn batch_one(
     path: &std::path::Path,
@@ -978,11 +1063,12 @@ fn batch_one(
     margin_mm: f64,
     suffix: &str,
     plain: bool,
+    mock: bool,
     ai: Option<(f32, &str)>,
     app: &tauri::AppHandle,
     cancel: &AtomicBool,
     mut on_frac: impl FnMut(&'static str, f64) + Send,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<BatchOut, String> {
     let img = io::load_rgba8(path).map_err(|e| tr!("file rusak atau bukan gambar ({e:#})", "damaged file or not an image ({e:#})"))?;
     if img.w * img.h > MAX_SOURCE_PX {
         return Err(tr!("gambar terlalu besar ({:.0} Mpx, maksimal {})", "image too large ({:.0} MP, max. {})", (img.w * img.h) as f64 / 1e6, MAX_SOURCE_PX / 1_000_000));
@@ -1031,31 +1117,41 @@ fn batch_one(
     let dual = plain && distress::any_active(&plan.settings);
     // with the plain print the render is the first half of the work
     let part = if dual { 0.5 } else { 1.0 };
-    let res = studiozea_engine::band::render_packed(&plan, BAND_PX, |_, y1, _| {
+    let shirt = sablon::shirt_rgb(&s.shirt);
+    let new_ov = || mock.then(|| Overview::new(w, h, OVERVIEW_MAX));
+    let mut ov = new_ov();
+    let res = studiozea_engine::band::render_packed(&plan, BAND_PX, |y0, y1, o| {
+        if let Some(ov) = ov.as_mut() {
+            ov.add_rows(y0, o);
+        }
         on_frac("render", part * y1 as f64 / h as f64);
         !cancel.load(Ordering::Acquire)
     });
     let Some((packed, checks)) = res else {
         return Err("dibatalkan".into());
     };
+    let cm = [w as f64 / s.dpi * 2.54, h as f64 / s.dpi * 2.54];
     let base: String = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "desain".into()).chars().take(100).collect();
-    let name = format!("{base}_{:.0}x{:.0}cm{suffix}", w as f64 / s.dpi * 2.54, h as f64 / s.dpi * 2.54);
+    let name = format!("{base}_{:.0}x{:.0}cm{suffix}", cm[0], cm[1]);
     let pad = io::margin_px(margin_mm, s.dpi);
     let save_err = |e: anyhow::Error| tr!("gagal menyimpan: {e}", "cannot save: {e}");
     let out = free_path(out_dir, &if dual { format!("{name}_vintage") } else { name.clone() });
     io::save_png_packed_margin(&packed, &checks, s.dpi, &out, pad).map_err(save_err)?;
+    let mut mocks: Vec<u32> = ov.take().map(|o| mock_of(&o, shirt, Some(cancel))).into_iter().collect();
     if !dual {
-        return Ok(vec![out]);
+        return Ok(BatchOut { files: vec![out], mock: mocks, cm });
     }
     drop(packed);
-    let (packed, checks) = render_plain(&plan, |f| {
+    let mut ov = new_ov();
+    let (packed, checks) = render_plain(&plan, ov.as_mut(), |f| {
         on_frac("render", 0.5 + 0.5 * f);
         !cancel.load(Ordering::Acquire)
     })
     .ok_or_else(|| "dibatalkan".to_string())?;
     let out_plain = free_path(out_dir, &format!("{name}_biasa"));
     io::save_png_packed_margin(&packed, &checks, s.dpi, &out_plain, pad).map_err(save_err)?;
-    Ok(vec![out, out_plain])
+    mocks.extend(ov.map(|o| mock_of(&o, shirt, Some(cancel))));
+    Ok(BatchOut { files: vec![out, out_plain], mock: mocks, cm })
 }
 
 /// export many images with the same settings, one after the other (events
@@ -1070,11 +1166,13 @@ fn batch_export(
     margin_mm: Option<f64>,
     suffix: String,
     plain: Option<bool>,
+    mock: Option<bool>,
     ai: Option<f32>,
     ai_device: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     let plain = plain == Some(true);
+    let mock = mock == Some(true);
     let ai_device = ai_device.unwrap_or_else(|| "otomatis".into());
     let margin_mm = margin_mm.unwrap_or(0.0);
     if ai.is_some_and(|d| !(d.is_finite() && (0.0..=1.0).contains(&d))) {
@@ -1113,12 +1211,12 @@ fn batch_export(
             }
             let pb = PathBuf::from(p);
             let name = pb.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let item = |state: &'static str, frac: f64, msg: String| BatchItem { i, n, name: name.clone(), state, frac, msg };
+            let item = |state: &'static str, frac: f64, msg: String| BatchItem { i, n, name: name.clone(), state, frac, msg, files: Vec::new(), mock: Vec::new(), cm: None };
             let _ = app.emit("batch-item", item("mulai", 0.0, String::new()));
             let mut last = 0.0;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut phase = "";
-                batch_one(&pb, &dir, &job, fit_cm, margin_mm, &suffix, plain, ai.map(|d| (d, ai_device.as_str())), &app, &BATCH_CANCEL, |st, f| {
+                batch_one(&pb, &dir, &job, fit_cm, margin_mm, &suffix, plain, mock, ai.map(|d| (d, ai_device.as_str())), &app, &BATCH_CANCEL, |st, f| {
                     if st != phase || f - last >= 0.05 || f >= 1.0 {
                         (phase, last) = (st, f);
                         let _ = app.emit("batch-item", item(st, f, String::new()));
@@ -1130,8 +1228,8 @@ fn batch_export(
                 Ok(out) => {
                     ok += 1;
                     // the files saved, " + " between the vintage and the plain one
-                    let files: Vec<String> = out.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                    let _ = app.emit("batch-item", item("ok", 1.0, files.join(" + ")));
+                    let files: Vec<String> = out.files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    let _ = app.emit("batch-item", BatchItem { files: files.clone(), mock: out.mock, cm: Some(out.cm), ..item("ok", 1.0, files.join(" + ")) });
                 }
                 Err(e) => {
                     if BATCH_CANCEL.load(Ordering::Acquire) {
@@ -1623,6 +1721,15 @@ async fn sep_process(job: Job, sep: sablon::SepSettings, state: State<'_>) -> Re
 /// a separation done: the job, film infos, inks, base_after, delta E, flat colours
 type SepBuilt = (SepJob, Vec<FilmInfo>, Vec<sablon::Ink>, usize, f32, Vec<[u8; 3]>);
 
+/// the simulated print's dots mixed as light over the shirt (as it looks from a
+/// distance), at most OVERVIEW_MAX px
+fn preview_overview_of(preview: &io::Rgba8, shirt: [f32; 3]) -> (Vec<u8>, usize, usize) {
+    let (w, h) = (preview.w, preview.h);
+    let f = w.max(h).div_ceil(OVERVIEW_MAX).max(1);
+    let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
+    (box_light(&preview.px, w, h, 0, 0, ow, oh, f, shirt), ow, oh)
+}
+
 /// separate a prepared design at print size (`job.width_cm`); None when a newer request
 /// (`gen`) is waiting
 fn sep_build(prep: &Arc<Prepared>, source_overview: Arc<OverviewPx>, job: &Job, sep: &sablon::SepSettings, gen: u32) -> Result<Option<SepBuilt>, String> {
@@ -1646,11 +1753,8 @@ fn sep_build(prep: &Arc<Prepared>, source_overview: Arc<OverviewPx>, job: &Job, 
     let r = sablon::separate(&full, &plan.settings, sep);
     drop(full);
     let preview = io::Rgba8 { w, h, px: r.preview, has_alpha: true };
-    let f = w.max(h).div_ceil(OVERVIEW_MAX).max(1);
-    let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
     let shirt = sablon::shirt_rgb(&job.settings.shirt);
-    // the simulated print's dots mixed as light over the shirt (as it looks from a distance)
-    let preview_overview = (box_light(&preview.px, w, h, 0, 0, ow, oh, f, shirt), ow, oh);
+    let preview_overview = preview_overview_of(&preview, shirt);
     let infos = r
         .films
         .iter()
@@ -1956,7 +2060,8 @@ struct FilmOut {
 /// files, one ZIP, one PDF or one PSD (`out.format`) at `path` (its extension follows the
 /// format). `names` = the ink names in the user's language, film order. With
 /// `plain_path` and a separation with texture layers (vintage), the films without them
-/// are made and written there too. Returns the files written.
+/// are made and written there too. With `mock` the simulated prints are kept for
+/// mockups (`mock_print`), vintage first. Returns the files written.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn sep_export(
@@ -1967,8 +2072,9 @@ async fn sep_export(
     unique: Option<bool>,
     out: Option<FilmOut>,
     plain_path: Option<String>,
+    mock: Option<bool>,
     state: State<'_>,
-) -> Result<Vec<String>, String> {
+) -> Result<SepExported, String> {
     let sj = sep_job(&state)?;
     if gen.is_some_and(|g| g != sj.gen) {
         return Err(tr!("Separasi sudah diganti, ulangi", "The separation was replaced, try again"));
@@ -1982,17 +2088,34 @@ async fn sep_export(
     }
     let out = out.unwrap_or_default();
     let unique = unique == Some(true);
+    let mock = mock == Some(true);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut written = write_sep(&sj, path, &names, margin_mm, unique, &out)?;
+        let mut files = write_sep(&sj, path, &names, margin_mm, unique, &out)?;
+        let mut mocks = Vec::new();
+        if mock {
+            let (px, w, h) = sj.preview_overview.clone();
+            mocks.push(stash_mock(w, h, px, None));
+        }
         if let Some(pp) = plain_path {
             let plain = sep_plain(&sj);
             let plain_names = plain_names(&plain.films, &sj.films, &names);
-            written.extend(write_sep(&plain, pp, &plain_names, margin_mm, unique, &out)?);
+            files.extend(write_sep(&plain, pp, &plain_names, margin_mm, unique, &out)?);
+            if mock {
+                let (px, w, h) = preview_overview_of(&plain.preview, plain.shirt);
+                mocks.push(stash_mock(w, h, px, None));
+            }
         }
-        Ok(written)
+        Ok(SepExported { files, mock: mocks })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+struct SepExported {
+    files: Vec<String>,
+    /// the simulated prints kept for mockups (`mock_print`): vintage, then plain
+    mock: Vec<u32>,
 }
 
 /// the registration marks in words
@@ -2355,7 +2478,7 @@ async fn gang_add(path: String, job: Option<Job>, app: tauri::AppHandle) -> Resu
                 let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("gang");
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let none = AtomicBool::new(false);
-                let out = batch_one(&src, &dir, job, None, 0.0, &format!("_{:.0}dpi", job.settings.dpi), false, None, &app, &none, |_, _| {})?.swap_remove(0);
+                let out = batch_one(&src, &dir, job, None, 0.0, &format!("_{:.0}dpi", job.settings.dpi), false, false, None, &app, &none, |_, _| {})?.files.swap_remove(0);
                 let d = gang::load_design(&out).map_err(|e| eng(format!("{e:#}")))?;
                 (out, d, Some(path.clone()))
             }
@@ -2550,6 +2673,7 @@ async fn test_sheet(kaos: String, dpi: f64, path: String) -> Result<Exported, St
         h,
         checks,
         plain: None,
+        mock: None,
     })
 }
 
@@ -3026,6 +3150,7 @@ pub fn run() {
             overview,
             tile,
             export_png,
+            mock_print,
             test_sheet,
             source_name,
             textures,
@@ -3234,6 +3359,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// prints kept for mockups: taken once, the oldest goes when too many wait, a batch
+    /// waits for room (until told to stop)
+    #[test]
+    fn mock_prints_taken_once() {
+        let ids: Vec<u32> = (0..MOCK_KEEP as u8 + 1).map(|v| stash_mock(1, 1, vec![v, 0, 0, 255], None)).collect();
+        let held = |id: u32| MOCK_PRINTS.lock().unwrap().iter().any(|m| m.id == id);
+        assert!(!held(ids[0]), "the oldest goes");
+        assert!(ids[1..].iter().all(|&id| held(id)));
+        assert!(mock_print(ids[1]).is_ok());
+        assert!(mock_print(ids[1]).is_err(), "taken once");
+        assert!(mock_print(ids[0]).is_err());
+        // full again: a batch item waits for room, a stopped batch does not wait
+        stash_mock(1, 1, vec![0; 4], None);
+        let stop = AtomicBool::new(true);
+        let t0 = Instant::now();
+        let id = stash_mock(1, 1, vec![9, 9, 9, 255], Some(&stop));
+        assert!(t0.elapsed().as_secs() < 5 && held(id));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let taker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let first = MOCK_PRINTS.lock().unwrap().front().map(|m| m.id).unwrap();
+            mock_print(first).is_ok()
+        });
+        let t0 = Instant::now();
+        let id2 = stash_mock(1, 1, vec![1; 4], Some(&stop));
+        assert!(taker.join().unwrap());
+        assert!(t0.elapsed().as_millis() >= 250, "waited for the page to take one");
+        assert!(held(id) && held(id2), "nothing waiting was dropped");
+        // a wait that ran out: no more waiting until the page takes a print again
+        while MOCK_PRINTS.lock().unwrap().len() < MOCK_KEEP {
+            stash_mock(1, 1, vec![0; 4], None);
+        }
+        MOCK_UNTAKEN.store(true, Ordering::Release);
+        let go = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let id3 = stash_mock(1, 1, vec![2; 4], Some(&go));
+        assert!(t0.elapsed().as_millis() < 1000 && held(id3), "no wait once the page took none");
+        assert!(mock_print(id3).is_ok());
+        assert!(!MOCK_UNTAKEN.load(Ordering::Acquire), "a print taken: batches wait for room again");
+        let rest: Vec<u32> = MOCK_PRINTS.lock().unwrap().iter().map(|m| m.id).collect();
+        for id in rest {
+            let _ = mock_print(id);
+        }
+    }
+
     /// one export, vintage + plain: the plain print and films are those of the job
     /// without its texture layers, bit for bit, with the same ink names
     #[test]
@@ -3258,18 +3428,33 @@ mod tests {
         assert!(distress::any_active(&worn.settings));
         let png = |(p, c): (Packed, io::Checks)| io::png_packed_margin(&p, &c, 150.0, 0).unwrap();
         let (mut seen, mut last) = (0, 0.0);
-        let plain = png(render_plain(&worn, |f| {
+        let mut ov = Overview::new(w, h, OVERVIEW_MAX);
+        let plain = png(render_plain(&worn, Some(&mut ov), |f| {
             assert!(f >= last && f <= 1.0, "progress {last} -> {f}");
             (seen, last) = (seen + 1, f);
             true
         })
         .unwrap());
         assert!(seen > 0 && (last - 1.0).abs() < 1e-9, "progress to the end");
-        let alone = png(studiozea_engine::band::render_packed(&Plan::from_arc(prep.clone(), w, h, job.settings.clone()), BAND_PX, |_, _, _| true).unwrap());
+        let mut ov_alone = Overview::new(w, h, OVERVIEW_MAX);
+        let alone = png(studiozea_engine::band::render_packed(&Plan::from_arc(prep.clone(), w, h, job.settings.clone()), BAND_PX, |y0, _, o| {
+            ov_alone.add_rows(y0, o);
+            true
+        })
+        .unwrap());
         assert!(plain == alone, "the plain print differs from the job without texture");
-        let vintage = png(studiozea_engine::band::render_packed(&worn, BAND_PX, |_, _, _| true).unwrap());
+        // its mockup print: the overview of the job without texture, as seen over the shirt
+        let shirt = sablon::shirt_rgb(&job.settings.shirt);
+        assert!(ov.rgba(shirt) == ov_alone.rgba(shirt), "the plain mockup print differs");
+        let mut ov_worn = Overview::new(w, h, OVERVIEW_MAX);
+        let vintage = png(studiozea_engine::band::render_packed(&worn, BAND_PX, |y0, _, o| {
+            ov_worn.add_rows(y0, o);
+            true
+        })
+        .unwrap());
         assert!(vintage != plain, "the grain changes the print");
-        assert!(render_plain(&worn, |_| false).is_none(), "stops when asked");
+        assert!(ov_worn.rgba(shirt) != ov.rgba(shirt), "the vintage mockup print shows the grain");
+        assert!(render_plain(&worn, None, |_| false).is_none(), "stops when asked");
         assert!(!distress::any_active(&Plan::from_arc(prep, w, h, distress::plain(&vj.settings)).settings));
 
         // sablon: the plain films = a separation without the grain, the same names
@@ -3286,6 +3471,8 @@ mod tests {
             assert!((0..n).all(|q| a.bits.get(q) == b.bits.get(q)), "film {i}: plain differs from the separation without texture");
         }
         assert!(pl.preview.px == sa.preview.px, "the simulated print too");
+        // the plain mockup print = the simulated print without texture, over the shirt
+        assert!(preview_overview_of(&pl.preview, pl.shirt) == sa.preview_overview, "the plain simulated print for the mockup");
         // the vintage films: the same inks, fewer dots
         let cov = |f: &[sablon::Film]| f.iter().map(|x| x.bits.coverage()).sum::<f32>();
         assert!(cov(&sj.films) < cov(&pl.films), "{} vs {}", cov(&sj.films), cov(&pl.films));
