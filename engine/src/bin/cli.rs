@@ -61,7 +61,8 @@ struct Args {
     /// bintang | segitiga | rantai
     #[arg(long, default_value = "bulat")]
     bentuk: String,
-    /// am | fm | grain-halus | grain-sedang | grain-kasar
+    /// am | fm | interlock | bayer | difusi | grain-halus | grain-sedang | grain-kasar
+    /// (grain-* = the old grain screen; for grain over a halftone use --tekstur grain:...)
     #[arg(long, default_value = "am")]
     pola: String,
     /// tone: klasik (dot size = design value) | presisi (dots sized by light, as the eye
@@ -200,6 +201,9 @@ struct Args {
     /// mirror, invert, tile, scale_mm (texture width; default: cover the print),
     /// offset_mm (x;y from the centre). e.g.
     /// --tekstur gambar:path=lib:vintage-01.jpg,threshold=0.5
+    /// Grain (made by the engine, works over any --pola): grain:grain=halus|sedang|kasar
+    /// with mode, threshold (share of worn area), amount, zoom, invert, offset_mm, e.g.
+    /// --tekstur grain:grain=sedang,threshold=0.2
     #[arg(long = "tekstur", value_name = "gambar:key=val,...")]
     tekstur: Vec<String>,
     /// list the built-in textures and exit
@@ -211,7 +215,7 @@ struct Args {
 fn parse_layer(spec: &str) -> Result<distress::Layer> {
     let (kind, rest) = spec.split_once(':').unwrap_or((spec, ""));
     let kind = distress::Kind::parse(kind)
-        .ok_or_else(|| anyhow::anyhow!("unknown tekstur kind '{kind}' (use gambar:path=...)"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown tekstur kind '{kind}' (use gambar:path=... or grain:grain=sedang)"))?;
     let mut obj = serde_json::Map::new();
     obj.insert("kind".into(), serde_json::Value::String(kind.name().into()));
     let mut last: Option<String> = None;
@@ -232,11 +236,12 @@ fn parse_layer(spec: &str) -> Result<distress::Layer> {
                     "ulang" => "tile".to_string(),
                     "cara" => "mode".to_string(),
                     "geser" | "geser_mm" | "offset" => "offset_mm".to_string(),
+                    "butir" | "ukuran_butir" => "grain".to_string(),
                     _ => k,
                 };
-                const KEYS: [&str; 11] = [
+                const KEYS: [&str; 12] = [
                     "mode", "amount", "scale_mm", "zoom", "mirror", "angle", "path", "invert",
-                    "threshold", "tile", "offset_mm",
+                    "threshold", "tile", "offset_mm", "grain",
                 ];
                 if !KEYS.contains(&k.as_str()) {
                     bail!("unknown tekstur key '{k}' in '{spec}'");

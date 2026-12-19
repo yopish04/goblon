@@ -20,7 +20,7 @@ use base64::Engine as _;
 use serde::Serialize;
 use studiozea_engine::band::{pixel_checks_for, tone_rgba, Overview, Packed, Plan};
 use studiozea_engine::light::box_light;
-use studiozea_engine::{dtf, filmout, io, sablon, screen_info, Job, Prepared, ScreenInfo, Shirt};
+use studiozea_engine::{distress, dtf, filmout, io, sablon, screen_info, Job, Prepared, ScreenInfo, Shirt};
 use wasm_bindgen::prelude::*;
 // `initThreadPool(n)` for the worker: rayon's pool on n Web Workers
 #[cfg(all(target_arch = "wasm32", feature = "threads"))]
@@ -424,6 +424,8 @@ struct SepJob {
     angle: f64,
     /// shirt colour (sRGB 0..1), for the print of some films only
     shirt: [f32; 3],
+    /// the separation settings (the plain films of a vintage job are made with them)
+    sep: sablon::SepSettings,
 }
 
 #[derive(Serialize)]
@@ -551,6 +553,12 @@ struct Swatch {
     thumb: String,
 }
 
+#[derive(Serialize)]
+struct GrainSwatch {
+    grain: &'static str,
+    thumb: String,
+}
+
 fn data_url(png: &[u8]) -> String {
     format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
 }
@@ -570,6 +578,8 @@ pub struct Session {
     /// pattern swatches by screen angle (its f64 bits; u64::MAX = the default angles)
     swatches: Vec<(u64, String)>,
     textures: OnceCell<String>,
+    /// checks of the last plain print (`export_plain_png`): its render generation and checks
+    plain_checks: Option<(u32, io::Checks)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -860,6 +870,40 @@ impl Session {
         Ok(json(&Exported { w: rj.plan.w + 2 * pad, h: rj.plan.h + 2 * pad, checks }))
     }
 
+    /// the print has texture layers (vintage): a plain print can be exported too
+    pub fn has_texture(&self) -> bool {
+        self.job.as_ref().is_some_and(|rj| distress::any_active(&rj.plan.settings))
+    }
+
+    /// the plain ("biasa") print of a vintage job as PNG: the same design and size without
+    /// the texture layers, rendered now (the print itself must be done)
+    pub fn export_plain_png(&mut self, margin_mm: f64) -> Result<Vec<u8>, String> {
+        if !(margin_mm.is_finite() && (0.0..=100.0).contains(&margin_mm)) {
+            return Err(tr!("Margin harus 0 sampai 100 mm", "Margin must be 0–100 mm"));
+        }
+        let (rj, _) = self.rendered()?;
+        if !distress::any_active(&rj.plan.settings) {
+            return Err(tr!("Tidak ada tekstur: hasilnya sudah biasa", "No texture: the print is already plain"));
+        }
+        let plan = rj.plan.with_settings(distress::plain(&rj.plan.settings));
+        let (gen, dpi) = (rj.gen, rj.dpi);
+        let (packed, checks) = studiozea_engine::band::render_packed(&plan, BAND_PX, |_, _, _| true).ok_or_else(cancelled)?;
+        let png = io::png_packed_margin(&packed, &checks, dpi, io::margin_px(margin_mm, dpi)).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
+        self.plain_checks = Some((gen, checks));
+        Ok(png)
+    }
+
+    /// size and checks of the last plain PNG (JSON)
+    pub fn export_plain_info(&self, margin_mm: f64) -> Result<String, String> {
+        let (rj, _) = self.rendered()?;
+        let checks = match self.plain_checks {
+            Some((g, c)) if g == rj.gen => c,
+            _ => return Err(tr!("Belum diproses", "Not processed yet")),
+        };
+        let pad = io::margin_px(margin_mm.clamp(0.0, 100.0), rj.dpi);
+        Ok(json(&Exported { w: rj.plan.w + 2 * pad, h: rj.plan.h + 2 * pad, checks }))
+    }
+
     // ------------------------------------------------------------ sablon
     /// separate the open image into sablon films (Design settings `job` + separation
     /// `sep`, both JSON): SepResult as JSON
@@ -901,7 +945,7 @@ impl Session {
             .iter()
             .map(|fm| FilmInfo { role: fm.role, rgb: fm.ink.rgb, opacity: fm.ink.opacity, coverage: fm.bits.coverage(), src: fm.src, angle: fm.angle, inverted: fm.inverted })
             .collect();
-        self.sep = Some(SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt });
+        self.sep = Some(SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt, sep });
         let width_cm = w as f64 / dpi * 2.54;
         Ok(json(&SepResult {
             gen,
@@ -983,13 +1027,39 @@ impl Session {
     /// downloads, so separate files come as one ZIP. Returns the files as
     /// [u32 count] then per file [u32 name bytes][name][u32 data bytes][data]
     pub fn sep_export(&self, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<Vec<u8>, String> {
+        self.sep_export_of(false, base, names, margin_mm, out)
+    }
+
+    /// the separation has texture layers (vintage): plain films can be exported too
+    pub fn sep_has_texture(&self) -> bool {
+        self.sep.as_ref().is_some_and(|sj| distress::any_active(&sj.plan.settings))
+    }
+
+    /// `sep_export` of the plain ("biasa") films of a vintage separation: the same
+    /// design, size, inks and separation settings without the texture layers, made now
+    pub fn sep_export_plain(&self, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<Vec<u8>, String> {
+        self.sep_export_of(true, base, names, margin_mm, out)
+    }
+}
+
+impl Session {
+    fn sep_export_of(&self, plain: bool, base: &str, names: &str, margin_mm: f64, out: &str) -> Result<Vec<u8>, String> {
         let sj = self.sep_job()?;
         if !(margin_mm.is_finite() && (0.0..=50.0).contains(&margin_mm)) {
             return Err(tr!("Margin film harus 0 sampai 50 mm", "Film margin must be 0–50 mm"));
         }
         let names: Vec<String> = serde_json::from_str(names).map_err(|e| e.to_string())?;
         let out: FilmOut = if out.trim().is_empty() { FilmOut::default() } else { serde_json::from_str(out).map_err(|e| e.to_string())? };
-        let files = write_sep(sj, base, &names, margin_mm, &out, now_ms())?;
+        let files = if plain {
+            if !distress::any_active(&sj.plan.settings) {
+                return Err(tr!("Tidak ada tekstur: filmnya sudah biasa", "No texture: the films are already plain"));
+            }
+            let p = sep_plain(sj);
+            let names = plain_names(&p.films, &sj.films, &names);
+            write_sep(&p, base, &names, margin_mm, &out, now_ms())?
+        } else {
+            write_sep(sj, base, &names, margin_mm, &out, now_ms())?
+        };
         let mut v = Vec::with_capacity(4 + files.iter().map(|(n, d)| 8 + n.len() + d.len()).sum::<usize>());
         v.extend_from_slice(&(files.len() as u32).to_le_bytes());
         for (name, data) in &files {
@@ -1000,7 +1070,10 @@ impl Session {
         }
         Ok(v)
     }
+}
 
+#[wasm_bindgen]
+impl Session {
     // ------------------------------------------------------------ small tools
     /// print calibration sheet (220 x 300 mm) for a black or white shirt: the PNG
     pub fn test_sheet(&self, kaos: &str, dpi: f64) -> Result<Vec<u8>, String> {
@@ -1047,6 +1120,28 @@ impl Session {
         }
         self.swatches.push((key, v.clone()));
         Ok(v)
+    }
+
+    /// previews of the vintage grain sizes at `strength` (the share worn, 0..1), made by
+    /// the engine (JSON list of {grain, thumb}: white ink, the worn specks transparent,
+    /// 20 x 20 mm of the print)
+    pub fn grain_swatches(&self, strength: Option<f64>) -> Result<String, String> {
+        const PX: usize = 120;
+        let k = strength.filter(|v| v.is_finite()).unwrap_or(0.2).clamp(0.0, 1.0);
+        let list = studiozea_engine::noise::Grain::ALL
+            .iter()
+            .map(|&g| {
+                let mut px = distress::grain_preview(g, k, 20.0, PX);
+                for p in px.chunks_exact_mut(4) {
+                    if p[0] == 0 {
+                        p[3] = 0;
+                    }
+                }
+                let png = io::encode_png(&px, PX, PX, 72.0).map_err(|e| e.to_string())?;
+                Ok(GrainSwatch { grain: g.name(), thumb: data_url(&png) })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(json(&list))
     }
 
     /// the built-in vintage textures (JSON list of TextureInfo); own texture files are
@@ -1332,6 +1427,50 @@ fn zip_time(now: f64, tz_min: i32) -> zip::DateTime {
 }
 
 /// sep_export's files: (name, bytes), `now` = ms since 1970 (the ZIP's file times)
+/// the plain ("biasa") films of a vintage separation: the same design, size, inks and
+/// separation settings without the texture layers (as the desktop app)
+fn sep_plain(sj: &SepJob) -> SepJob {
+    let plan = sj.plan.with_settings(distress::plain(&sj.plan.settings));
+    let (w, h) = (plan.w, plan.h);
+    let src = plan.source();
+    let (rgb, alpha) = plan.prepared(0, 0, w, h);
+    let full = Prepared { w, h, pre_w: src.pre_w, src_box: src.src_box, rgb, alpha, bg: src.bg, bg_used: src.bg_used, solid: plan.solid(0, 0, w, h), spot_edit: plan.spot_edit(0, 0, w, h) };
+    let r = sablon::separate(&full, &plan.settings, &sj.sep);
+    drop(full);
+    SepJob {
+        gen: sj.gen,
+        dpi: sj.dpi,
+        plan,
+        source_overview: sj.source_overview.clone(),
+        films: r.films,
+        preview: io::Rgba8 { w, h, px: r.preview, has_alpha: true },
+        preview_overview: (Vec::new(), 0, 0),
+        lpi: sj.lpi,
+        angle: sj.angle,
+        shirt: sj.shirt,
+        sep: sj.sep.clone(),
+    }
+}
+
+/// the ink names (`names`, in the order of the vintage films `of`) for the plain films:
+/// the same role and ink; a film only the plain print has is named by its colour
+fn plain_names(plain: &[sablon::Film], of: &[sablon::Film], names: &[String]) -> Vec<String> {
+    let mut used = vec![false; of.len()];
+    plain
+        .iter()
+        .map(|f| {
+            let same = (0..of.len()).find(|&i| !used[i] && of[i].role == f.role && of[i].ink.rgb == f.ink.rgb);
+            match same.and_then(|i| names.get(i).map(|n| (i, n))) {
+                Some((i, n)) => {
+                    used[i] = true;
+                    n.clone()
+                }
+                None => format!("#{:02X}{:02X}{:02X}", f.ink.rgb[0], f.ink.rgb[1], f.ink.rgb[2]),
+            }
+        })
+        .collect()
+}
+
 fn write_sep(sj: &SepJob, base: &str, names: &[String], margin_mm: f64, out: &FilmOut, now: f64) -> Result<Vec<(String, Vec<u8>)>, String> {
     out.marks.validate().map_err(|_| tr!("Ukuran tanda register 3–30 mm, garis 0,05–2 mm (paling tebal ¼ ukuran)", "Registration marks 3–30 mm, line 0.05–2 mm (at most ¼ of the size)"))?;
     let need = out.marks.min_margin_mm();

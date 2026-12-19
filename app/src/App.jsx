@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import logoMark from './logo-mark.svg'
-import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, uniqueNames, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode, toMarks, marksMinMargin, REG_SHAPES } from './presets.js'
+import { SEP_PRESETS, AI_DENOISE, AI_MAX_PX, LOW_DPI, aiScaleFor, ANGLES, DEFAULTS, IMAGE_KEYS, isTextMode, textFineLpi, shirtFor, DPIS, SIZES, LOOK_KEYS, PROJECT_KEYS, mergeSettings, pickSettings, LPI_MAX, LPI_MIN, PATTERNS, PRESETS, SHAPES, newTexture, optLabel, sizeLabel, shirtCss, toJob, toSep, inkName, uniqueNames, rgbHex, hexRgb, okInks, shirtTone, inkSets, isSpotMode, toMarks, marksMinMargin, REG_SHAPES, GRAINS, GRAIN_MAX, hasTexture, plainPathOf } from './presets.js'
 import { BRANDS } from './merek.js'
 import { STD, STD_ID, ALL_ID, allCatalog, inkKind, catalogPalette, inkTitle, inkRef, inkLine, splitLine, findInk, okCatalogs, readXlsx, catalogsFromSheets, hexToRgb8, lab8, nearestIn, brandName, inkShort } from './katalog.js'
 import CanvasViewer from './CanvasViewer.jsx'
@@ -808,33 +808,63 @@ export default function App() {
     if (s.sepFormat === 'psd') return L(`Tersimpan PSD (${n} spot channel) + lembar info PDF di ${dir}`, `Saved the PSD (${n} spot channels) + info sheet PDF in ${dir}`)
     return L(`Tersimpan ${n} film + simulasi + lembar info (PDF & teks) di ${dir}`, `Saved ${n} films + simulation + info sheet (PDF & text) in ${dir}`)
   }
+  // the processed print has a vintage texture and the plain print is wanted too
+  const dualOut = !!(res?.job?.settings?.distress?.length && s.dualOut !== false)
+  const [saving, setSaving] = useState(false)
   const exportFilms = async () => {
-    if (!canExport || !res?.sablon) return
+    if (!canExport || !res?.sablon || saving) return
     const base = (img?.name || 'desain').replace(/\.[^.]+$/, '')
     const [fname, ext] = FORMAT_EXT[WEB && s.sepFormat === 'png' ? 'zip' : s.sepFormat] || FORMAT_EXT.zip
-    const p = await save({ defaultPath: `${base}_sablon_${res.films.length}film.${ext}`, filters: [{ name: fname, extensions: [ext] }] })
+    const dual = dualOut
+    const p = await save({ defaultPath: `${base}_sablon_${res.films.length}film${dual ? '_vintage' : ''}.${ext}`, filters: [{ name: fname, extensions: [ext] }] })
     if (!p) return
+    setSaving(true)
     try {
-      const files = await invoke('sep_export', { path: p, names: filmNames(), marginMm: Number(s.sepMargin) || 0, out: filmOut() })
-      flash(savedText(files))
+      const plainPath = dual ? plainPathOf(p) : null
+      const files = await invoke('sep_export', { path: p, names: filmNames(), marginMm: Number(s.sepMargin) || 0, out: filmOut(), plainPath })
+      flash(dual ? savedDualText(files) : savedText(files))
     } catch (e) {
       setErr(String(e))
+    } finally {
+      setSaving(false)
     }
   }
+  // the films of a vintage + plain export: two sets of the same kind
+  const savedDualText = (files) => {
+    const n = res?.films?.length || 0
+    const tag = (f) => (/_biasa/i.test(f.split(/[\\/]/).pop()) ? 'b' : 'v')
+    const main = (t) => files.filter((f) => tag(f) === t && !/_info\.(pdf|txt)$|_\d\d_[^\\/]*\.png$/i.test(f))
+    const [v, b] = [main('v'), main('b')]
+    const list = [...v, ...b].map((f) => f.split(/[\\/]/).pop()).join(' · ')
+    if (WEB) return L(`Diunduh vintage + biasa: ${files.join(', ')} (${n} film masing-masing).`, `Downloaded vintage + plain: ${files.join(', ')} (${n} films each).`)
+    const dir = files[0].replace(/[\\/][^\\/]*$/, '')
+    if (!b.length) return L(`Tersimpan versi vintage (${n} film) di ${dir}; versi biasa tidak dibuat (tidak ada tekstur aktif).`, `Saved the vintage version (${n} films) in ${dir}; no plain version (no active texture).`)
+    return L(`Tersimpan 2 versi, ${n} film masing-masing: vintage + biasa (tanpa tekstur) di ${dir}: ${list}`, `Saved 2 versions, ${n} films each: vintage + plain (no texture) in ${dir}: ${list}`)
+  }
   const exportPng = async () => {
-    if (!canExport) return
+    if (!canExport || saving) return
     if (res?.sablon) return exportFilms()
     const js = res.job.settings
-    const pat = typeof js.pattern === 'string' ? js.pattern : `grain-${js.pattern.grain}`
+    const pat = typeof js.pattern === 'string' ? js.pattern : 'am'
     const base = (img?.name || 'desain').replace(/\.[^.]+$/, '')
-    const name = `${base}_${res.width_cm.toFixed(0)}x${res.height_cm.toFixed(0)}cm_${res.dpi}dpi_${pat === 'am' ? js.lpi + 'lpi-' + js.shape : pat}.png`
+    const dual = dualOut
+    const name = `${base}_${res.width_cm.toFixed(0)}x${res.height_cm.toFixed(0)}cm_${res.dpi}dpi_${pat === 'am' ? js.lpi + 'lpi-' + js.shape : pat}${dual ? '_vintage' : ''}.png`
     const p = await save({ defaultPath: name, filters: [{ name: 'PNG', extensions: ['png'] }] })
     if (!p) return
+    setSaving(true)
     try {
-      const r = await invoke('export_png', { path: p, marginMm: Number(s.marginMm) || 0 })
-      flash(L(`Tersimpan: ${r.path} (${(r.bytes / 1e6).toFixed(1)} MB, ${r.w}×${r.h} px). Cek: semi-transparan ${r.checks.semi}, titik kecil ${r.checks.tiny}.`, `Saved: ${r.path} (${(r.bytes / 1e6).toFixed(1)} MB, ${r.w}×${r.h} px). Check: semi-transparent ${r.checks.semi}, tiny dots ${r.checks.tiny}.`))
+      const r = await invoke('export_png', { path: p, marginMm: Number(s.marginMm) || 0, plainPath: dual ? plainPathOf(p) : null })
+      const mb = (b) => (b / 1e6).toFixed(1)
+      if (r.plain) {
+        flash(L(`Tersimpan 2 file (${r.w}×${r.h} px): vintage ${r.path} (${mb(r.bytes)} MB) dan biasa tanpa tekstur ${r.plain.path} (${mb(r.plain.bytes)} MB). Cek: semi-transparan ${r.checks.semi + r.plain.checks.semi}, titik kecil ${r.checks.tiny + r.plain.checks.tiny}.`,
+          `Saved 2 files (${r.w}×${r.h} px): vintage ${r.path} (${mb(r.bytes)} MB) and plain, no texture ${r.plain.path} (${mb(r.plain.bytes)} MB). Check: semi-transparent ${r.checks.semi + r.plain.checks.semi}, tiny dots ${r.checks.tiny + r.plain.checks.tiny}.`))
+      } else {
+        flash(L(`Tersimpan: ${r.path} (${mb(r.bytes)} MB, ${r.w}×${r.h} px). Cek: semi-transparan ${r.checks.semi}, titik kecil ${r.checks.tiny}.`, `Saved: ${r.path} (${mb(r.bytes)} MB, ${r.w}×${r.h} px). Check: semi-transparent ${r.checks.semi}, tiny dots ${r.checks.tiny}.`))
+      }
     } catch (e) {
       setErr(String(e))
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -1081,6 +1111,8 @@ export default function App() {
     const js = toJob(s)
     const sep = toSep(s, catPalette, extraPalette)
     const fitCm = s.batchFit === 'kotak' ? [Number(s.batchW), Number(s.batchH)] : null
+    // a vintage look: the plain films too (from the same separation settings)
+    const dual = js.settings.distress.length > 0 && s.dualOut !== false
     const { files, dir } = batch
     const slash = dir.includes('\\') ? '\\' : '/'
     sepBatchStop.current = false
@@ -1095,8 +1127,8 @@ export default function App() {
       try {
         const r = await invoke('sep_batch_one', { path: files[i], job: js, sep, fitCm })
         const base = name.replace(/\.[^.]+$/, '')
-        const out = `${dir}${slash}${base}_${r.width_cm.toFixed(0)}x${r.height_cm.toFixed(0)}cm_sablon_${r.films.length}film.png`
-        const w = await invoke('sep_export', { path: out, names: uniqueNames(r.films.map(filmLabel)), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true, out: filmOut(name) })
+        const out = `${dir}${slash}${base}_${r.width_cm.toFixed(0)}x${r.height_cm.toFixed(0)}cm_sablon_${r.films.length}film${dual ? '_vintage' : ''}.png`
+        const w = await invoke('sep_export', { path: out, names: uniqueNames(r.films.map(filmLabel)), marginMm: Number(s.sepMargin) || 0, gen: r.gen, unique: true, out: filmOut(name), plainPath: dual ? plainPathOf(out) : null })
         ok++
         it = { i, n, name, state: 'ok', frac: 1, msg: w[0], films: r.films.length }
       } catch (e) {
@@ -1114,11 +1146,12 @@ export default function App() {
     if (sablon) return startSepBatch()
     const js = toJob(s)
     const ss = js.settings
-    const pat = typeof ss.pattern === 'string' ? ss.pattern : `grain-${ss.pattern.grain}`
+    const pat = typeof ss.pattern === 'string' ? ss.pattern : 'am'
     const suffix = `_${ss.dpi}dpi_${ss.halftone_area === 0 ? 'tanpa-halftone' : (ss.true_dots ? 'titik-warna-' : '') + (pat === 'am' ? ss.lpi + 'lpi-' + ss.shape : pat)}`
     setBatch((b) => ({ ...b, running: true, cur: null, log: [], done: null }))
     try {
-      await invoke('batch_export', { paths: batch.files, outDir: batch.dir, job: js, fitCm: s.batchFit === 'kotak' ? [Number(s.batchW), Number(s.batchH)] : null, marginMm: Number(s.marginMm) || 0, suffix, ai: s.batchAi ? AI_DENOISE[s.aiHalus] ?? 0.5 : null, aiDevice: s.aiDevice })
+      // plain: with a vintage texture each image is saved _vintage and _biasa
+      await invoke('batch_export', { paths: batch.files, outDir: batch.dir, job: js, fitCm: s.batchFit === 'kotak' ? [Number(s.batchW), Number(s.batchH)] : null, marginMm: Number(s.marginMm) || 0, suffix, plain: s.dualOut !== false, ai: s.batchAi ? AI_DENOISE[s.aiHalus] ?? 0.5 : null, aiDevice: s.aiDevice })
     } catch (e) {
       setBatch((b) => ({ ...b, running: false }))
       flash(String(e))
@@ -1703,7 +1736,7 @@ export default function App() {
               {PRESETS.map((p) => <option key={p.id} value={p.id}>{L(p.name, p.en)}</option>)}
             </select>
           </Row>
-          <Row label={L('Pola', 'Pattern')} hint={PATTERN_HINT()[s.pattern] || L('AM: titik bersudut (rosette) seperti sablon. FM: titik acak halus. Grain: butiran vintage.', 'AM: angled dots (rosette) like screen printing. FM: fine random dots. Grain: vintage grain.')}>
+          <Row label={L('Pola', 'Pattern')} hint={PATTERN_HINT()[s.pattern] || L('AM: titik bersudut (rosette) seperti sablon. FM: titik acak halus. Butiran vintage (grain) ada di tab Tekstur dan bisa dipakai dengan pola mana pun.', 'AM: angled dots (rosette) like screen printing. FM: fine random dots. The vintage grain is in the Texture tab and goes with any pattern.')}>
             <select value={s.pattern} onChange={(e) => set({ pattern: e.target.value })}>
               {PATTERNS.map((o) => <option key={o[0]} value={o[0]}>{optLabel(o)}</option>)}
             </select>
@@ -2328,7 +2361,13 @@ export default function App() {
       })()}
     </>
   )
-  const sectionTekstur = <TextureLayers layers={s.distress || []} onChange={(d) => set({ distress: d })} />
+  const sectionTekstur = (
+    <>
+      <GrainBlock s={s} set={set} />
+      <h4 className="subhead">{L('Tekstur gambar', 'Image textures')}</h4>
+      <TextureLayers layers={s.distress || []} onChange={(d) => set({ distress: d })} />
+    </>
+  )
   const sectionBody = { gambar: sectionGambar, kaos: sectionKaos, ukuran: sectionUkuran, halftone: sectionHalftone, warna: sectionWarna, tekstur: sectionTekstur }[sablon && sec === 'halftone' ? 'warna' : !sablon && sec === 'warna' ? 'halftone' : sec]
 
   const sideDesain = (
@@ -2347,8 +2386,14 @@ export default function App() {
       <div className="scroll">{sectionBody}</div>
       <footer className="foot">
         {alerts}
-        <button className="btn primary wide big" disabled={!canExport} onClick={exportPng} type="button" title={sablon ? L('Simpan film per tinta + simulasi + lembar info, sesuai format di Output film (Ctrl E)', 'Save the films per ink + simulation + info sheet, in the Film output format (Ctrl E)') : L('Simpan PNG siap cetak (Ctrl E)', 'Save the print-ready PNG (Ctrl E)')}>
-          <Icon name="download" size={18} /><span>{sablon ? L(`Export ${res?.films?.length || ''} film`, `Export ${res?.films?.length || ''} films`) : 'Export PNG'}</span>
+        {hasTexture(s) && (
+          <label className="dualout" title={L('Satu kali export, dua hasil: versi vintage (dengan tekstur / grain) dan versi biasa tanpa tekstur, ukuran dan pengaturan lain sama. File: .._vintage dan .._biasa.', 'One export, two results: the vintage version (with the texture / grain) and the plain version without it, same size and other settings. Files: .._vintage and .._biasa.')}>
+            <input type="checkbox" checked={s.dualOut !== false} onChange={(e) => set({ dualOut: e.target.checked })} />
+            <span>{L('Simpan juga versi biasa (tanpa tekstur)', 'Also save the plain version (no texture)')}</span>
+          </label>
+        )}
+        <button className="btn primary wide big" disabled={!canExport || saving} onClick={exportPng} type="button" title={sablon ? L('Simpan film per tinta + simulasi + lembar info, sesuai format di Output film (Ctrl E)', 'Save the films per ink + simulation + info sheet, in the Film output format (Ctrl E)') : L('Simpan PNG siap cetak (Ctrl E)', 'Save the print-ready PNG (Ctrl E)')}>
+          <Icon name="download" size={18} /><span>{saving ? L('Menyimpan…', 'Saving…') : (sablon ? L(`Export ${res?.films?.length || ''} film`, `Export ${res?.films?.length || ''} films`) : 'Export PNG') + (dualOut && canExport ? L(' (vintage + biasa)', ' (vintage + plain)') : '')}</span>
         </button>
         {!sablon && <button className="link testsheet" onClick={makeTestSheet} type="button" title={L('22 × 30 cm: grid LPI × bentuk titik, tes titik/lubang minimum, chart warna', '22 × 30 cm: LPI × dot shape grid, min. dot/hole test, colour chart')}>
           <Icon name="sheet" size={13} /><span>{L('Lembar uji cetak', 'Test print sheet')} ({s.shirtType === 'putih' ? L('kaos putih', 'white shirt') : L('kaos hitam', 'black shirt')}, {s.dpi} DPI)…</span>
@@ -2448,7 +2493,7 @@ export default function App() {
           <ul className="batchlog">
             {batch.log.map((it) => (
               <li key={it.i} className={it.state === 'ok' ? 'ok' : 'bad'} title={it.msg}>
-                {it.state === 'ok' ? '✓' : '✗'} {it.name}{it.state === 'gagal' ? ` — ${it.msg}` : ` → ${it.msg.split(/[\\/]/).pop()}`}
+                {it.state === 'ok' ? '✓' : '✗'} {it.name}{it.state === 'gagal' ? ` — ${it.msg}` : ` → ${it.msg.split(' + ').map((f) => f.split(/[\\/]/).pop()).join(' + ')}`}
               </li>
             ))}
           </ul>
@@ -2485,6 +2530,56 @@ const TEX_FILTERS = () => [{ name: L('Tekstur', 'Textures'), extensions: ['png',
 
 // up to 3 textures stacked on one design: holes of every layer are joined, fades multiply
 const MAX_TEX_LAYERS = 3
+/** the vintage grain: a texture over any halftone pattern (or over solid colour). Used only
+ *  when turned on; the type in a select, with an engine-made preview at the strength */
+function GrainBlock({ s, set }) {
+  const [sw, setSw] = useState({})
+  const amt = Math.min(GRAIN_MAX, Math.max(1, Number(s.grainAmt) || 20))
+  const on = !!s.grainOn
+  useEffect(() => {
+    if (!on) return undefined
+    let live = true
+    const t = setTimeout(() => {
+      invoke('grain_swatches', { strength: amt / 100 })
+        .then((v) => live && setSw(Object.fromEntries(v.map((x) => [x.grain, x.thumb]))))
+        .catch(() => {})
+    }, 150)
+    return () => {
+      live = false
+      clearTimeout(t)
+    }
+  }, [amt, on])
+  const g = GRAINS.some(([v]) => v === s.grain) ? s.grain : 'sedang'
+  // the preview's white ink in black on a light shirt
+  const light = shirtTone(s) === 'terang'
+  return (
+    <>
+      <Row label="Grain" hint={L('Butiran vintage (seperti sablon lama yang sudah dicuci) di atas halftone pola apa pun (AM, FM, interlock, bentuk titik) atau di atas warna padat. Bukan pola halftone: halftone tetap dipilih di tab Halftone. Hanya dipakai kalau dicentang. Lubang terkecil tetap ≥ 0,15 mm, tanpa semi-transparan.', 'Vintage grain (like an old, washed screen print) over any halftone pattern (AM, FM, interlock, dot shapes) or over solid colour. Not a halftone pattern: the halftone is still chosen in the Halftone tab. Used only when ticked. The smallest holes stay ≥ 0.15 mm, nothing semi-transparent.')}>
+        <label className="grainuse">
+          <input type="checkbox" checked={on} onChange={(e) => set({ grainOn: e.target.checked })} />
+          <span>{L('Pakai grain', 'Use grain')}</span>
+        </label>
+      </Row>
+      <Row label={L('Jenis', 'Type')} hint={L('Ukuran butiran di cetakan. Halus: bintik kecil rapat. Sedang: bintik tidak rata, paling umum. Kasar: bercak aus besar.', 'Speck size on the print. Fine: small dense specks. Medium: uneven specks, the usual one. Coarse: big worn patches.')}>
+        <select value={g} disabled={!on} onChange={(e) => set({ grain: e.target.value })}>
+          {GRAINS.map((o) => <option key={o[0]} value={o[0]}>{optLabel(o)}</option>)}
+        </select>
+        {on && sw[g] && <img className="grainprev" src={sw[g]} alt="" draggable={false} title={L('Contoh 2 × 2 cm di cetakan', '2 × 2 cm of the print')} style={{ background: shirtCss(s), filter: light ? 'invert(1)' : undefined }} />}
+      </Row>
+      {on && (
+        <>
+          <Row label={L('Kekuatan', 'Strength')} hint={L('Berapa banyak tinta yang aus (lubang). 15–25 % = vintage halus, 35 % ke atas = sangat aus.', 'How much of the ink is worn away (holes). 15–25 % = subtle vintage, 35 % and up = heavily worn.')}>
+            <Slider min={1} max={GRAIN_MAX} step={1} value={amt} onCommit={(v) => set({ grainAmt: v })} format={(v) => `${Math.round(v)}%`} />
+          </Row>
+          <Row label={L('Cara', 'Mode')} hint={L('Lubang: butiran jadi lubang kecil di tinta (kaos terlihat). Campur: lubang + nada sedikit memudar. Pudar: hanya memudarkan nada (titik mengecil), tanpa lubang.', 'Holes: the specks become small holes in the ink (the shirt shows). Mix: holes + a slight fade. Fade: only fades the tones (smaller dots), no holes.')}>
+            <Seg value={s.grainMode || 'lubang'} onChange={(v) => set({ grainMode: v })} options={[['lubang', L('Lubang', 'Holes')], ['campur', L('Campur', 'Mix')], ['pudar', L('Pudar', 'Fade')]]} />
+          </Row>
+        </>
+      )}
+    </>
+  )
+}
+
 function TextureLayers({ layers, onChange }) {
   const [act, setAct] = useState(0)
   const n = layers.length

@@ -228,7 +228,7 @@ function call(cmd, args = {}, transfer = []) {
 }
 
 // the engine commands of the desktop app that run in the worker as they are
-const ENGINE = new Set(['overview', 'tile', 'sep_overview', 'sep_tile', 'pattern_swatches', 'textures', 'texture_file', 'min_dot_info', 'source_name'])
+const ENGINE = new Set(['overview', 'tile', 'sep_overview', 'sep_tile', 'pattern_swatches', 'grain_swatches', 'textures', 'texture_file', 'min_dot_info', 'source_name'])
 
 /** the desktop app's `invoke` (Tauri commands), answered in the browser */
 export async function invoke(cmd, args = {}) {
@@ -257,18 +257,39 @@ export async function invoke(cmd, args = {}) {
       return r
     }
     case 'export_png': {
+      // with plainPath and a vintage print: the plain print too, a second file
       const name = nameOf(args.path)
-      const r = await call('export_png', { marginMm: Number(args.marginMm) || 0 })
-      if (!(await offer(r.png, name))) throw notSaved()
-      return { path: name, bytes: r.png.byteLength, w: r.w, h: r.h, checks: r.checks }
+      const marginMm = Number(args.marginMm) || 0
+      const r = await call('export_png', { marginMm })
+      // the plain print renders while the viewer saves the first file
+      const plainNext = args.plainPath ? call('export_plain_png', { marginMm }) : null
+      if (!(await offer(r.png, name))) {
+        await plainNext?.catch(() => null)
+        throw notSaved()
+      }
+      let plain = null
+      const p = plainNext && (await plainNext)
+      if (p) {
+        const pname = nameOf(args.plainPath)
+        if (await offer(p.png, pname)) plain = { path: pname, bytes: p.png.byteLength, checks: p.checks }
+      }
+      return { path: name, bytes: r.png.byteLength, w: r.w, h: r.h, checks: r.checks, plain }
     }
     case 'sep_export': {
-      const base = nameOf(args.path).replace(/\.(png|zip|pdf|psd)$/i, '')
-      const out = await call('sep_export', { base, names: args.names || [], marginMm: Number(args.marginMm) || 0, out: args.out || {} })
+      const baseOf = (path) => nameOf(path).replace(/\.(png|zip|pdf|psd)$/i, '')
+      const opts = { names: args.names || [], marginMm: Number(args.marginMm) || 0, out: args.out || {} }
+      const out = await call('sep_export', { base: baseOf(args.path), ...opts })
+      // with plainPath and a vintage separation: the films without the texture too, made
+      // while the first files are saved
+      const plainNext = args.plainPath ? call('sep_export', { base: baseOf(args.plainPath), plain: true, ...opts }) : null
       // one file after the other (PSD + info PDF)
       const saved = []
       for (const f of out) if (await offer(f.data, f.name)) saved.push(f.name)
-      if (!saved.length) throw notSaved()
+      if (!saved.length) {
+        await plainNext?.catch(() => null)
+        throw notSaved()
+      }
+      for (const f of plainNext ? await plainNext : []) if (await offer(f.data, f.name)) saved.push(f.name)
       return saved
     }
     case 'save_image': {

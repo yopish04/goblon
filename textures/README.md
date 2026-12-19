@@ -26,6 +26,13 @@ Untuk menghapus tekstur: hapus filenya dari folder ini lalu commit.
   tetap kecil.
 - Nama file pakai huruf kecil dan tanda `-`, misalnya `plastisol-retak-01.png`.
 
+## Grain (tanpa file)
+
+Grain vintage di tab **Tekstur** (paling atas) tidak memakai file dari folder ini: butirannya
+dibuat engine (noise gradien 3 oktaf + bercak lambat beberapa mm, lalu disamakan
+distribusinya, jadi *Kekuatan 20 %* = ± 20 % tinta aus). Ukuran halus / sedang / kasar,
+bisa ditumpuk dengan tekstur gambar dan dipakai bersama halftone pola apa pun.
+
 ## Cara aplikasi memakai tekstur
 
 - Tekstur diperbesar sampai **menutupi seluruh cetakan** (rasio tetap, di tengah), lalu

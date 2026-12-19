@@ -81,7 +81,9 @@ fn dtf_print_matches_the_desktop() {
     // the result is not complete yet: a placeholder tile, and no export
     let (_, _, gen, rows) = head(&s.tile("result", 0, 0, 0).unwrap());
     assert_eq!((gen, rows), (p["gen"].as_u64().unwrap() as u32, 0));
-    assert!(s.export_png(0.0).unwrap_err().contains("not finished"));
+    // (the message language is global and other tests switch it)
+    let e = s.export_png(0.0).unwrap_err();
+    assert!(e.contains("not finished") || e.contains("belum selesai"), "{e}");
 
     let events = render_all(&mut s);
     assert!(events.len() >= 3, "several bands: {}", events.len());
@@ -221,4 +223,171 @@ fn tools_swatches_textures_test_sheet() {
     assert!(px.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255));
     let (d, a): (usize, u32) = serde_json::from_str(&s.min_dot_info(300.0)).unwrap();
     assert!(d > 0 && a > 0);
+}
+
+// ---------------------------------------------------------------- vintage + plain
+
+/// `job` with a vintage grain layer (holes, `k` of the area worn)
+fn vintage(mut j: Job, g: studiozea_engine::noise::Grain, k: f32) -> Job {
+    let mut l = studiozea_engine::distress::Layer::grain(g);
+    l.mode = Some(studiozea_engine::distress::Mode::Lubang);
+    l.threshold = Some(k);
+    l.amount = Some(k);
+    j.settings.distress = vec![l];
+    j
+}
+
+/// the files of one film export: [u32 count]{u32 name, name, u32 len, data}
+fn bundle(v: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let u = |i: usize| u32::from_le_bytes(v[i..i + 4].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    let mut i = 4;
+    for _ in 0..u(0) {
+        let nl = u(i);
+        let name = String::from_utf8(v[i + 4..i + 4 + nl].to_vec()).unwrap();
+        i += 4 + nl;
+        let dl = u(i);
+        out.push((name, v[i + 4..i + 4 + dl].to_vec()));
+        i += 4 + dl;
+    }
+    assert_eq!(i, v.len());
+    out
+}
+
+/// the entries of a ZIP (name, bytes)
+fn unzip(z: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(z)).unwrap();
+    (0..z.len())
+        .map(|i| {
+            let mut f = z.by_index(i).unwrap();
+            let mut v = Vec::new();
+            f.read_to_end(&mut v).unwrap();
+            (f.name().to_string(), v)
+        })
+        .collect()
+}
+
+/// pixels with ink (opaque)
+fn inked(png: &[u8]) -> usize {
+    let (_, _, px) = decode(png);
+    assert!(px.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255), "no semi-transparent pixel");
+    px.chunks_exact(4).filter(|p| p[3] == 255).count()
+}
+
+#[test]
+fn one_export_gives_the_vintage_and_the_plain_print() {
+    use studiozea_engine::noise::Grain;
+    let image = data("muted_photo_colours.png");
+    let mut s = Session::new();
+    s.set_lang("en");
+    s.open_image(&image, "foto.png").unwrap();
+    let plain_job = job(16.0, 200.0);
+    // no texture: nothing to make plain
+    s.process(&serde_json::to_string(&plain_job).unwrap()).unwrap();
+    render_all(&mut s);
+    assert!(!s.has_texture());
+    let e = s.export_plain_png(0.0).unwrap_err();
+    assert!(e.contains("No texture") || e.contains("Tidak ada tekstur"), "{e}");
+
+    let vj = vintage(plain_job.clone(), Grain::Sedang, 0.25);
+    s.process(&serde_json::to_string(&vj).unwrap()).unwrap();
+    render_all(&mut s);
+    assert!(s.has_texture());
+    assert!(s.export_plain_info(0.0).is_err(), "no plain print made yet");
+    for margin in [0.0, 3.0] {
+        let worn = s.export_png(margin).unwrap();
+        let plain = s.export_plain_png(margin).unwrap();
+        // the vintage print = the desktop's; the plain one = the desktop's without the texture
+        assert!(worn == desktop_png(&image, &vj, margin), "margin {margin}: vintage differs from the desktop");
+        assert!(plain == desktop_png(&image, &plain_job, margin), "margin {margin}: plain differs from a job without texture");
+        let (a, b) = (inked(&worn), inked(&plain));
+        assert!(a < b, "the grain wears the print: {a} vs {b}");
+        assert!((b - a) as f64 / b as f64 > 0.05, "worn share {}", (b - a) as f64 / b as f64);
+        let meta: serde_json::Value = serde_json::from_str(&s.export_plain_info(margin).unwrap()).unwrap();
+        let (pw, ph, _) = decode(&plain);
+        assert_eq!((meta["w"].as_u64().unwrap() as usize, meta["h"].as_u64().unwrap() as usize), (pw, ph));
+        assert_eq!(meta["checks"]["semi"], 0);
+        assert_eq!(meta["checks"]["impure"], 0);
+    }
+    // the vintage render itself is untouched by the plain export
+    assert!(s.export_png(0.0).unwrap() == desktop_png(&image, &vj, 0.0));
+}
+
+#[test]
+fn sablon_vintage_and_plain_films() {
+    use studiozea_engine::noise::Grain;
+    let image = data("muted_photo_colours.png");
+    let plain_job = job(14.0, 150.0);
+    let vj = vintage(plain_job.clone(), Grain::Kasar, 0.3);
+    let out = serde_json::json!({ "format": "zip", "notes": { "design": "foto.png", "date": "19-12-2026 10:00", "tz_min": 420 } }).to_string();
+
+    // the plain separation on its own
+    let mut p = Session::new();
+    p.set_lang("id");
+    p.open_image(&image, "foto.png").unwrap();
+    let rp: serde_json::Value = serde_json::from_str(&p.sep_process(&serde_json::to_string(&plain_job).unwrap(), "{}").unwrap()).unwrap();
+    let n = rp["films"].as_array().unwrap().len();
+    let names: Vec<String> = (0..n).map(|i| format!("tinta {}", i + 1)).collect();
+    let names = serde_json::to_string(&names).unwrap();
+    assert!(!p.sep_has_texture());
+    assert!(p.sep_export_plain("x", &names, 12.0, &out).is_err(), "no texture: nothing plain to add");
+    let alone = unzip(&bundle(&p.sep_export("foto_biasa", &names, 12.0, &out).unwrap())[0].1);
+
+    // the vintage separation and its plain films from one export
+    let mut s = Session::new();
+    s.set_lang("id");
+    s.open_image(&image, "foto.png").unwrap();
+    let rv: serde_json::Value = serde_json::from_str(&s.sep_process(&serde_json::to_string(&vj).unwrap(), "{}").unwrap()).unwrap();
+    assert_eq!(rv["films"].as_array().unwrap().len(), n, "the same films");
+    assert!(s.sep_has_texture());
+    let worn = unzip(&bundle(&s.sep_export("foto_vintage", &names, 12.0, &out).unwrap())[0].1);
+    let plain_files = bundle(&s.sep_export_plain("foto_biasa", &names, 12.0, &out).unwrap());
+    assert_eq!(plain_files[0].0, "foto_biasa.zip");
+    let plain = unzip(&plain_files[0].1);
+    assert_eq!(plain.len(), n + 3, "print + films + info PDF + info text");
+    // the plain films and print = the separation without the texture, byte for byte
+    for (name, bytes) in plain.iter().filter(|(n, _)| n.ends_with(".png")) {
+        let same = alone.iter().find(|(m, _)| m == name).unwrap_or_else(|| panic!("{name} missing"));
+        assert!(bytes == &same.1, "{name}: plain differs from a separation without texture");
+    }
+    // each vintage film is the plain one worn: fewer dots, never a new one
+    for i in 1..=n {
+        let film = |files: &[(String, Vec<u8>)], tag: &str| {
+            let want = format!("foto_{tag}_{i:02}_tinta-{i}.png");
+            decode(&files.iter().find(|(m, _)| *m == want).unwrap_or_else(|| panic!("{want}")).1)
+        };
+        let ((w1, h1, a), (w2, h2, b)) = (film(&worn, "vintage"), film(&plain, "biasa"));
+        assert_eq!((w1, h1), (w2, h2));
+        let black = |px: &[u8]| px.chunks_exact(4).filter(|p| p[3] == 255 && p[0] == 0).count();
+        assert!(black(&a) <= black(&b), "film {i}: vintage {} > plain {}", black(&a), black(&b));
+        assert!(px_subset(&a, &b), "film {i}: a dot the plain film does not have");
+    }
+}
+
+/// every black film pixel of `a` is black in `b` too (the marks and labels the same)
+fn px_subset(a: &[u8], b: &[u8]) -> bool {
+    a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(p, q)| !(p[3] == 255 && p[0] == 0) || (q[3] == 255 && q[0] == 0))
+}
+
+#[test]
+fn grain_swatches_show_the_size_and_strength() {
+    let s = Session::new();
+    let at = |k: f64| -> Vec<(String, f64)> {
+        let v: Vec<serde_json::Value> = serde_json::from_str(&s.grain_swatches(Some(k)).unwrap()).unwrap();
+        v.iter()
+            .map(|x| {
+                let url = x["thumb"].as_str().unwrap();
+                let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, url.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+                let (w, h, px) = decode(&png);
+                assert_eq!((w, h), (120, 120));
+                assert!(px.chunks_exact(4).all(|p| p[3] == 0 || p == [255, 255, 255, 255]), "white ink or nothing");
+                (x["grain"].as_str().unwrap().to_string(), px.chunks_exact(4).filter(|p| p[3] == 0).count() as f64 / (w * h) as f64)
+            })
+            .collect()
+    };
+    let (low, high) = (at(0.15), at(0.4));
+    assert_eq!(low.iter().map(|(g, _)| g.as_str()).collect::<Vec<_>>(), ["halus", "sedang", "kasar"]);
+    for ((g, a), (_, b)) in low.iter().zip(&high) {
+        assert!(*a > 0.03 && *a < 0.4 && a < b, "{g}: {a} -> {b}");
+    }
 }

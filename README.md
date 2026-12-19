@@ -188,7 +188,7 @@ persis.
    DPI 150–600, dan **metode resize**: *Lanczos* (paling tajam, default) atau *Bicubic*
    (lebih halus, seperti Photoshop). Ditampilkan ukuran hasil dalam px/cm/inci dan
    resolusi efektif gambar sumber. Urutan: hapus background → crop → trim → resize.
-4. **Halftone**: preset (Referensi 35 LPI rosette, Tajam, Foto/FM, Vintage grain, GCR,
+4. **Halftone**: preset (Referensi 35 LPI rosette, Tajam, Foto/FM, GCR,
    Pop art titik besar/bintang, Retro segitiga/garis). **Pola** dipilih dari kotak contoh
    yang dirender langsung oleh engine: 13 bentuk (bulat, elips, kotak, berlian, garis,
    silang, gelombang, arsir, titik kasar analog, **bintang**, **segitiga**, **rantai**).
@@ -196,7 +196,8 @@ persis.
    ditampilkan). **Sudut** bebas 0–360° (Auto = 22,5° seperti referensi). Di kaos
    putih/berwarna: **Rosette** (C/Y sudut, M sudut + 45°) atau **titik di atas titik**.
    Grid Auto/Rapi/Presisi, channel hitam K, tepi tajam.
-   Pola lain (menu **Pola**): *FM / stokastik*, *Grain* halus/sedang/kasar, dan:
+   Pola lain (menu **Pola**): *FM / stokastik*, dan (grain vintage bukan pola lagi: ada di
+   tab **Tekstur** dan bisa dipakai dengan pola mana pun):
    - **Halftone interlock (rapi)**: titik bulat seragam, semua warna di grid yang sama
      (45°, bisa diubah), terang dan gelap saling mengunci seperti papan catur di 50 %;
      di ujung nada titik tidak diganti bintik acak (FM) melainkan titik terkecil yang
@@ -229,7 +230,17 @@ persis.
    *Gradasi saja*: blok warna tetap solid dengan warna asli, titik hanya di bagian yang
    memudar ke warna kaos (glow, bayangan, asap, pinggiran). Slider 1–100 % mengatur luas
    area titik. Alpha tetap 0/255 (underbase putih tajam).
-5. **Tekstur vintage**: pilih tekstur dari pustaka (thumbnail). Kotak **+ Tambah…** memilih
+5. **Tekstur vintage**: **Grain** (paling atas): butiran aus seperti sablon lama yang sudah
+   dicuci, di atas halftone pola apa pun (AM, FM, interlock, bentuk titik) atau di atas
+   warna padat (Halftone mati). Hanya dipakai kalau **Pakai grain** dicentang (bawaan mati;
+   tidak ada preset yang menyalakannya). **Jenis** dipilih di select: *Halus* (butir
+   ± 0,4 mm), *Sedang* (± 0,75 mm), *Kasar* (± 1,4 mm), dengan contoh 2 × 2 cm yang dirender
+   langsung oleh engine; **Kekuatan** 1–60 % (bagian tinta yang aus, bawaan 20 %) dan cara
+   *Lubang* / *Campur* / *Pudar*. Pengaturan lama dengan pola *Grain* dibuka sebagai
+   halftone AM + grain ukuran yang sama (dicentang). Butirannya
+   dibuat engine (tanpa file), sama persis di setiap komputer, dan tetap bersih untuk cetak:
+   lubang dan titik ≥ 0,15 mm, tanpa semi-transparan, juga di semua film sablon.
+   **Tekstur gambar**: pilih tekstur dari pustaka (thumbnail). Kotak **+ Tambah…** memilih
    satu atau banyak file sekaligus (PNG/JPG/TIFF/WebP/BMP, maks. 300 MB per file); file disalin
    ke **pustaka saya** (★, folder `%APPDATA%\com.studiozea.dtf\tekstur`) dan muncul lagi setiap
    aplikasi dibuka, jadi tidak perlu upload ulang. File yang sama (nama + ukuran) tidak
@@ -255,6 +266,12 @@ persis.
    file rusak dilewati dan dilaporkan. Nama file yang sudah ada tidak ditimpa (`-2`, `-3`…).
 7. **Export PNG**: RGBA 8-bit dengan DPI tersimpan. File selalu dicek dulu: tidak boleh
    ada piksel semi-transparan, warna tidak murni, atau titik di bawah 0,15 mm.
+   **Biasa + vintage sekaligus**: kalau grain atau tekstur aktif, centang *Simpan juga
+   versi biasa (tanpa tekstur)* (bawaan nyala) di atas tombol Export. Satu kali export
+   menghasilkan dua file dengan ukuran dan pengaturan lain yang sama: `…_vintage.png`
+   (dengan tekstur) dan `…_biasa.png` (tanpa tekstur). Berlaku juga untuk **Export film**
+   sablon (dua set film: `…_vintage` dan `…_biasa`, warna tinta sama) dan **Export banyak**
+   (setiap gambar dua file).
 
 **Gang sheet** (tab *Gang sheet* di kanan atas): menyusun banyak desain siap cetak dalam satu
 lembar film supaya hemat. **Tambah gambar…** (bisa pilih banyak sekaligus, atau seret ke

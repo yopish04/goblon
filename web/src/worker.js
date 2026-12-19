@@ -98,6 +98,13 @@ function run(cmd, a) {
       const png = ses.export_png(a.marginMm)
       return { png: png.buffer, ...JSON.parse(ses.export_info(a.marginMm)) }
     }
+    case 'export_plain_png': {
+      // the same print without the texture layers (null: the print has none)
+      finish()
+      if (!ses.has_texture()) return null
+      const png = ses.export_plain_png(a.marginMm)
+      return { png: png.buffer, ...JSON.parse(ses.export_plain_info(a.marginMm)) }
+    }
     case 'sep_process':
       return JSON.parse(ses.sep_process(JSON.stringify(a.job), JSON.stringify(a.sep || {})))
     case 'sep_overview':
@@ -105,11 +112,15 @@ function run(cmd, a) {
     case 'sep_tile':
       return ses.sep_tile(a.kind, a.level, a.tx, a.ty).buffer
     case 'sep_export':
-      return unbundle(ses.sep_export(a.base, JSON.stringify(a.names), a.marginMm, JSON.stringify(a.out)))
+      // plain: the films without the texture layers (none when the separation has none)
+      if (a.plain && !ses.sep_has_texture()) return []
+      return unbundle((a.plain ? ses.sep_export_plain : ses.sep_export).call(ses, a.base, JSON.stringify(a.names), a.marginMm, JSON.stringify(a.out)))
     case 'test_sheet':
       return { png: ses.test_sheet(a.kaos, a.dpi).buffer }
     case 'pattern_swatches':
       return JSON.parse(ses.pattern_swatches(a.angle == null ? undefined : Number(a.angle)))
+    case 'grain_swatches':
+      return JSON.parse(ses.grain_swatches(a.strength == null ? undefined : Number(a.strength)))
     case 'textures':
       return JSON.parse(ses.textures())
     case 'texture_file':

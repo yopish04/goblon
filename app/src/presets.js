@@ -25,13 +25,35 @@ export const LPI_MAX = 150
 export const PATTERNS = [
   ['am', 'Halftone AM (rosette)', 'AM halftone (rosette)'],
   ['fm', 'FM / stokastik', 'FM / stochastic'],
-  ['grain-halus', 'Grain halus', 'Fine grain'],
-  ['grain-sedang', 'Grain sedang', 'Medium grain'],
-  ['grain-kasar', 'Grain kasar', 'Coarse grain'],
   ['interlock', 'Interlock (paling rapi)', 'Interlock (cleanest)'],
   ['bayer', 'Dither Bayer', 'Bayer dither'],
   ['difusi', 'Dither difusi', 'Diffusion dither'],
 ]
+
+// Vintage grain (engine distress layer kind "grain"): worn specks laid over the halftone
+// (any pattern) or over solid colour. Not a halftone pattern: it goes with every one.
+// Used only when the user turns it on (grainOn); the type is chosen apart from that.
+export const GRAINS = [
+  ['halus', 'Halus (butir ± 0,4 mm)', 'Fine (± 0.4 mm specks)'],
+  ['sedang', 'Sedang (butir ± 0,75 mm)', 'Medium (± 0.75 mm specks)'],
+  ['kasar', 'Kasar (butir ± 1,4 mm)', 'Coarse (± 1.4 mm specks)'],
+]
+const grainUsed = (s) => !!s.grainOn && GRAINS.some(([v]) => v === s.grain)
+export const GRAIN_MODES = ['lubang', 'campur', 'pudar']
+export const GRAIN_MAX = 60 // % worn at most
+
+/** the print has a vintage texture (grain or a texture image): the export can give the
+ *  plain print too */
+export const hasTexture = (s) => grainUsed(s) || (s.distress || []).some((l) => l && l.path)
+
+/** the plain file next to a vintage one: name_vintage.png -> name_biasa.png, else
+ *  name.png -> name_biasa.png */
+export function plainPathOf(p) {
+  const m = /_vintage(\.[^.\\/]*)?$/i.exec(p)
+  if (m) return p.slice(0, m.index) + '_biasa' + (m[1] || '')
+  const e = /\.[^.\\/]*$/.exec(p)
+  return e ? p.slice(0, e.index) + '_biasa' + e[0] : p + '_biasa'
+}
 
 // Vintage texture layer (engine Settings.distress): a texture from the built-in
 // library (repository folder textures/, path "lib:<file>") or a file of the user.
@@ -66,7 +88,6 @@ export const PRESETS = [
   { id: 'ref', name: 'Referensi (35 LPI rosette)', en: 'Classic (35 LPI rosette)', set: { pattern: 'am', lpi: 35, shape: 'bulat', grid: 'auto', k: 'off', edges: false, ...AUTO_ANGLE } },
   { id: 'tajam', name: 'Tajam (tepi huruf bersih)', en: 'Sharp (clean text edges)', set: { pattern: 'am', lpi: 35, shape: 'bulat', grid: 'auto', k: 'off', edges: true, ...AUTO_ANGLE } },
   { id: 'foto', name: 'Foto / detail halus (FM)', en: 'Photo / fine detail (FM)', set: { pattern: 'fm', edges: false, halftoneOn: true } },
-  { id: 'vintage', name: 'Vintage grain', en: 'Vintage grain', set: { pattern: 'grain-sedang', edges: false, halftoneOn: true } },
   { id: 'netral', name: 'Kaos putih + hitam K (GCR)', en: 'White shirt + black K (GCR)', set: { pattern: 'am', lpi: 35, shape: 'bulat', grid: 'auto', k: 'gcr', edges: false, ...AUTO_ANGLE } },
   { id: 'popart', name: 'Pop art: titik besar (8 LPI, 45°)', en: 'Pop art: big dots (8 LPI, 45°)', set: { pattern: 'am', lpi: 8, shape: 'bulat', grid: 'auto', edges: false, angle: 45, rosette: null, halftoneOn: true } },
   { id: 'bintang', name: 'Pop art: bintang (6 LPI)', en: 'Pop art: stars (6 LPI)', set: { pattern: 'am', lpi: 6, shape: 'bintang', grid: 'auto', edges: false, angle: 0, rosette: null, halftoneOn: true } },
@@ -117,6 +138,11 @@ export const DEFAULTS = {
   // value (the old look: prints lighter than the design). Projects saved without it: klasik
   tone: 'presisi',
   distress: [],
+  grainOn: false, // vintage grain texture (Tekstur tab): used only when turned on
+  grain: 'sedang', // its type: halus | sedang | kasar
+  grainAmt: 20, // % of the print worn by the grain
+  grainMode: 'lubang', // lubang (holes) | campur (holes + fade) | pudar (fade)
+  dualOut: true, // a print with texture: export the plain print (_biasa) with the vintage one
   batchFit: 'lebar', // export banyak: lebar = width above, kotak = fit inside batchW x batchH cm
   batchW: 30,
   batchH: 40,
@@ -218,7 +244,9 @@ function hexToRgb(h) {
 export function toJob(s) {
   const shirt =
     s.shirtType === 'hitam' ? { type: 'hitam' } : s.shirtType === 'putih' ? { type: 'putih' } : { type: 'warna', rgb: hexToRgb(s.shirtColor) }
-  const pattern = s.pattern.startsWith('grain') ? { grain: s.pattern.split('-')[1] } : s.pattern
+  // (the grain is a texture now: an old grain pattern is AM, see mergeSettings)
+  const pattern = s.pattern.startsWith('grain') ? 'am' : s.pattern
+  const grainK = Math.min(GRAIN_MAX, Math.max(1, Number(s.grainAmt) || 20)) / 100
   return {
     remove_bg: s.bg,
     bg_tolerance: s.bgTolerance == null ? null : Number(s.bgTolerance),
@@ -252,21 +280,27 @@ export function toJob(s) {
       knockout: s.shirtType === 'warna' ? Number(s.knockout) : 0,
       edges: !!s.edges,
       tone: s.tone === 'klasik' ? 'klasik' : 'presisi',
-      distress: (s.distress || [])
-        .filter((l) => l.path)
-        .map((l) => ({
-          kind: 'gambar',
-          path: l.path,
-          mode: l.mode,
-          threshold: Number(l.threshold),
-          amount: Number(l.amount),
-          zoom: Number(l.zoom) || 1,
-          angle: Number(l.angle) || 0,
-          mirror: !!l.mirror,
-          invert: !!l.invert,
-          tile: true,
-          offset_mm: (Array.isArray(l.offset_mm) && l.offset_mm.length === 2 ? l.offset_mm : [0, 0]).map((v) => Number(v) || 0),
-        })),
+      distress: [
+        ...(s.distress || [])
+          .filter((l) => l.path)
+          .map((l) => ({
+            kind: 'gambar',
+            path: l.path,
+            mode: l.mode,
+            threshold: Number(l.threshold),
+            amount: Number(l.amount),
+            zoom: Number(l.zoom) || 1,
+            angle: Number(l.angle) || 0,
+            mirror: !!l.mirror,
+            invert: !!l.invert,
+            tile: true,
+            offset_mm: (Array.isArray(l.offset_mm) && l.offset_mm.length === 2 ? l.offset_mm : [0, 0]).map((v) => Number(v) || 0),
+          })),
+        // the grain over everything (holes: the worn share; fade: its strength)
+        ...(grainUsed(s)
+          ? [{ kind: 'grain', grain: s.grain, mode: GRAIN_MODES.includes(s.grainMode) ? s.grainMode : 'lubang', threshold: grainK, amount: grainK }]
+          : []),
+      ],
     },
   }
 }
@@ -306,6 +340,8 @@ const ENUMS = {
   aiDevice: ['otomatis', 'cpu'],
   textStyle: ['padat', 'halus'],
   tone: ['presisi', 'klasik'],
+  grain: GRAINS.map(([v]) => v),
+  grainMode: GRAIN_MODES,
   printMode: ['dtf', 'sablon'],
   sepMethod: ['simulasi', 'index', 'spot'],
   sepSet: ['auto', 'katalog', 'cmyk', 'grayscale', 'dasar', 'dasar-abu-dulu', 'hemat', 'gelap', 'saya'],
@@ -352,6 +388,7 @@ function okValue(k, v) {
   if (k === 'sepSpots') return okSpots(v)
   if (k === 'distress') return Array.isArray(v) && v.length <= 4 && v.every((l) => l && typeof l === 'object' && (l.path === null || typeof l.path === 'string'))
   if (k === 'angle' || k === 'bgTolerance' || k === 'sepWhiteAngle') return v === null || Number.isFinite(v)
+  if (k === 'grainAmt') return Number.isFinite(v) && v >= 1 && v <= GRAIN_MAX
   if (k === 'regSize') return Number.isFinite(v) && v >= 3 && v <= 30
   if (k === 'regLine') return Number.isFinite(v) && v >= 0.05 && v <= 2
   if (k === 'rosette' || k === 'bgPockets') return v === null || typeof v === 'boolean'
@@ -364,6 +401,14 @@ export function mergeSettings(base, saved, keys) {
   const out = { ...base }
   if (!saved || typeof saved !== 'object') return out
   for (const k of keys) if (k in saved && okValue(k, saved[k])) out[k] = saved[k]
+  // the grain was a halftone pattern before (grain-halus | sedang | kasar), chosen by the
+  // user: now AM halftone with the grain texture of that size, turned on
+  const old = typeof saved.pattern === 'string' && /^grain-(halus|sedang|kasar)$/.exec(saved.pattern)
+  if (old && keys.includes('pattern')) {
+    out.pattern = 'am'
+    if (keys.includes('grain') && !('grain' in saved)) out.grain = old[1]
+    if (keys.includes('grainOn') && !('grainOn' in saved)) out.grainOn = true
+  }
   return out
 }
 

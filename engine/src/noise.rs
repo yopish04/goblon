@@ -49,3 +49,243 @@ pub fn green_noise(g: Grain) -> &'static Tile {
         Grain::Kasar => K.get_or_init(|| decode_u32(G_KASAR)),
     }
 }
+
+impl Grain {
+    pub fn name(self) -> &'static str {
+        match self {
+            Grain::Halus => "halus",
+            Grain::Sedang => "sedang",
+            Grain::Kasar => "kasar",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Grain> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "halus" | "fine" | "kecil" => Some(Grain::Halus),
+            "sedang" | "medium" => Some(Grain::Sedang),
+            "kasar" | "coarse" | "besar" => Some(Grain::Kasar),
+            _ => None,
+        }
+    }
+
+    pub const ALL: [Grain; 3] = [Grain::Halus, Grain::Sedang, Grain::Kasar];
+}
+
+// ------------------------------------------------------------------ vintage grain texture
+//
+// The grain TEXTURE of the vintage layers (`distress::Kind::Grain`), not the old grain
+// screen above: a field of worn specks laid over any screen (AM, FM, interlock ...) or
+// over solid colour. Gradient noise in three octaves (rough, irregular speck outlines)
+// on a slow octave a few millimetres wide (the wear is denser in some places, as on a
+// washed print), mapped through its own distribution so the value is uniform on 0..1:
+// "kekuatan 20 %" makes 20 % of the area worn before the print clean-up. Basic IEEE
+// operations only (no libm), so every platform gives the same bits.
+
+/// lattice spacing of the grain's base octave in mm: the specks come out at about a
+/// third of it
+pub fn grain_cell_mm(g: Grain) -> f64 {
+    match g {
+        Grain::Halus => 0.42,
+        Grain::Sedang => 0.75,
+        Grain::Kasar => 1.4,
+    }
+}
+
+/// size of the slow "where it wears more" octave, mm
+pub const GRAIN_PATCH_MM: f64 = 9.0;
+/// weight of the slow octave against the speck octaves (1, 0.5, 0.25): a little
+/// unevenness, still an even grain from a distance
+const GRAIN_PATCH_W: f64 = 0.25;
+
+/// splitmix64 finaliser
+#[inline(always)]
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// 16 unit gradients, k * 22.5 degrees (H = cos 45)
+const H: f64 = std::f64::consts::FRAC_1_SQRT_2;
+const GRAD: [(f64, f64); 16] = [
+    (1.0, 0.0),
+    (0.923_879_532_511_286_7, 0.382_683_432_365_089_8),
+    (H, H),
+    (0.382_683_432_365_089_8, 0.923_879_532_511_286_7),
+    (0.0, 1.0),
+    (-0.382_683_432_365_089_8, 0.923_879_532_511_286_7),
+    (-H, H),
+    (-0.923_879_532_511_286_7, 0.382_683_432_365_089_8),
+    (-1.0, 0.0),
+    (-0.923_879_532_511_286_7, -0.382_683_432_365_089_8),
+    (-H, -H),
+    (-0.382_683_432_365_089_8, -0.923_879_532_511_286_7),
+    (0.0, -1.0),
+    (0.382_683_432_365_089_8, -0.923_879_532_511_286_7),
+    (H, -H),
+    (0.923_879_532_511_286_7, -0.382_683_432_365_089_8),
+];
+
+/// 6t^5 - 15t^4 + 10t^3
+#[inline(always)]
+fn fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// 2D gradient noise at (x, y) in lattice units, about -0.7..0.7
+#[inline]
+fn gradient_noise(x: f64, y: f64, seed: u64) -> f64 {
+    let (xf, yf) = (x.floor(), y.floor());
+    let (fx, fy) = (x - xf, y - yf);
+    let (ix, iy) = (xf as i64, yf as i64);
+    let g = |i: i64, j: i64, dx: f64, dy: f64| {
+        let h = mix64((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (j as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f) ^ seed);
+        let (gx, gy) = GRAD[(h >> 60) as usize];
+        gx * dx + gy * dy
+    };
+    let n00 = g(ix, iy, fx, fy);
+    let n10 = g(ix + 1, iy, fx - 1.0, fy);
+    let n01 = g(ix, iy + 1, fx, fy - 1.0);
+    let n11 = g(ix + 1, iy + 1, fx - 1.0, fy - 1.0);
+    let (u, v) = (fade(fx), fade(fy));
+    let a = n00 + (n10 - n00) * u;
+    let b = n01 + (n11 - n01) * u;
+    a + (b - a) * v
+}
+
+/// the speck octaves at (x, y) in base-lattice units; octaves 2 and 3 turned (3-4-5 and
+/// 5-12-13 triangles) and shifted so no lattice lines up
+#[inline]
+fn grain_specks(x: f64, y: f64) -> f64 {
+    let o0 = gradient_noise(x, y, 0x5eed_0001);
+    let o1 = gradient_noise(2.0 * (0.6 * x - 0.8 * y) + 17.31, 2.0 * (0.8 * x + 0.6 * y) - 5.93, 0x5eed_0002);
+    let o2 = gradient_noise(
+        4.0 * (5.0 / 13.0 * x + 12.0 / 13.0 * y) - 41.77,
+        4.0 * (-12.0 / 13.0 * x + 5.0 / 13.0 * y) + 23.11,
+        0x5eed_0003,
+    );
+    o0 + 0.5 * o1 + 0.25 * o2
+}
+
+/// the slow octave at (x, y) in patch-lattice units
+#[inline]
+fn grain_patches(x: f64, y: f64) -> f64 {
+    GRAIN_PATCH_W * gradient_noise(x + 3.71, y - 8.13, 0x5eed_0004)
+}
+
+/// distribution of `grain_specks + grain_patches` (the two are independent), as values
+/// of its CDF on an even grid
+struct GrainCdf {
+    lo: f64,
+    /// bins per unit of value
+    inv: f64,
+    /// CDF at lo + k / inv, k = 0..=BINS
+    t: Vec<f64>,
+}
+
+const CDF_BINS: usize = 4096;
+
+impl GrainCdf {
+    fn get() -> &'static GrainCdf {
+        static C: OnceLock<GrainCdf> = OnceLock::new();
+        C.get_or_init(|| {
+            // 512 x 512 samples of each part on independent grids, wide enough for
+            // thousands of lattice cells of both
+            const N: usize = 512;
+            let mut v: Vec<f64> = (0..N * N)
+                .map(|k| {
+                    let (i, j) = ((k % N) as f64, (k / N) as f64);
+                    let s = grain_specks(i * 0.618_034 + 0.31, j * 0.583_1 + 0.77);
+                    let (pi, pj) = ((k * 7 % N) as f64, (k * 13 / N % N) as f64);
+                    s + grain_patches(pi * 0.611 + 0.13, pj * 0.597 + 0.41)
+                })
+                .collect();
+            v.sort_by(f64::total_cmp);
+            let (lo, hi) = (v[0], v[v.len() - 1]);
+            let inv = CDF_BINS as f64 / (hi - lo);
+            let mut t = Vec::with_capacity(CDF_BINS + 1);
+            let mut c = 0usize;
+            for b in 0..=CDF_BINS {
+                let e = lo + b as f64 / inv;
+                while c < v.len() && v[c] <= e {
+                    c += 1;
+                }
+                t.push(c as f64 / v.len() as f64);
+            }
+            GrainCdf { lo, inv, t }
+        })
+    }
+
+    #[inline]
+    fn at(&self, v: f64) -> f64 {
+        let f = (v - self.lo) * self.inv;
+        if f.is_nan() || f <= 0.0 {
+            return 0.0;
+        }
+        if f >= CDF_BINS as f64 {
+            return 1.0;
+        }
+        let b = f.floor();
+        let k = b as usize;
+        self.t[k] + (self.t[k + 1] - self.t[k]) * (f - b)
+    }
+}
+
+/// The grain texture placed on a print: darkness 0..1 (1 = worn), uniform over the
+/// print, as a pure function of the absolute print pixel.
+pub struct GrainField {
+    /// mm per print pixel
+    mmpp: f64,
+    inv_cell: f64,
+    inv_patch: f64,
+    off: [f64; 2],
+    cdf: &'static GrainCdf,
+}
+
+impl GrainField {
+    /// `zoom` scales the specks (1 = the size of `g`), `offset_mm` moves the texture
+    pub fn new(g: Grain, zoom: f64, dpi: f64, offset_mm: [f64; 2]) -> GrainField {
+        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        GrainField {
+            mmpp: 25.4 / dpi,
+            inv_cell: 1.0 / (grain_cell_mm(g) * zoom),
+            inv_patch: 1.0 / (GRAIN_PATCH_MM * zoom),
+            off: offset_mm,
+            cdf: GrainCdf::get(),
+        }
+    }
+
+    /// darkness at print pixel (x, y)
+    #[inline]
+    pub fn at(&self, x: usize, y: usize) -> f64 {
+        let xm = (x as f64 + 0.5) * self.mmpp - self.off[0];
+        let ym = (y as f64 + 0.5) * self.mmpp - self.off[1];
+        let v = grain_specks(xm * self.inv_cell, ym * self.inv_cell) + grain_patches(xm * self.inv_patch, ym * self.inv_patch);
+        self.cdf.at(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grain_field_is_uniform_and_scales_with_the_size() {
+        // the share of pixels above 1 - k is about k (kekuatan = worn share)
+        for g in Grain::ALL {
+            let f = GrainField::new(g, 1.0, 300.0, [0.0, 0.0]);
+            let (w, h) = (1200usize, 1200usize);
+            let v: Vec<f64> = (0..w * h).map(|p| f.at(p % w, p / w)).collect();
+            assert!(v.iter().all(|x| (0.0..=1.0).contains(x)));
+            for k in [0.1, 0.25, 0.5] {
+                let share = v.iter().filter(|&&x| x > 1.0 - k).count() as f64 / v.len() as f64;
+                assert!((share - k).abs() < 0.06, "{g:?} {k}: {share}");
+            }
+        }
+        // same pixels, same values; offsets move the texture by whole mm
+        let a = GrainField::new(Grain::Sedang, 1.0, 300.0, [0.0, 0.0]);
+        let b = GrainField::new(Grain::Sedang, 1.0, 300.0, [25.4, 0.0]);
+        assert_eq!(a.at(700, 5), GrainField::new(Grain::Sedang, 1.0, 300.0, [0.0, 0.0]).at(700, 5));
+        assert!((a.at(400, 9) - b.at(700, 9)).abs() < 1e-9);
+    }
+}

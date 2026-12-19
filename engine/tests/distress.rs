@@ -1,7 +1,8 @@
 //! Vintage texture layers (`Settings.distress`, Rust-native, no Python golden):
 //! the built-in library (repository folder textures/), imported files (1-bit TIFF,
-//! RGBA PNG), every mode x shirt x dpi prints clean and deterministic, band /
-//! window identity, cover placement, old jobs and removed procedural looks.
+//! RGBA PNG), the engine's own grain over every screen, every mode x shirt x dpi
+//! prints clean and deterministic, band / window identity, cover placement, sablon
+//! films, old jobs and removed procedural looks.
 //! Set DISTRESS_PRINT=1 to print the regression hashes instead of checking them.
 
 use std::path::{Path, PathBuf};
@@ -12,11 +13,22 @@ use studiozea_engine::{
     distress::{self, Layer, Mode},
     io, library,
     noise::Grain,
-    render, resize, run, Job, Pattern, Prepared, Settings, Shirt,
+    render, resize, run,
+    sablon::{separate, SepSettings},
+    Job, Pattern, Prepared, Settings, Shirt, TrueDots,
 };
 
 const NAVY: [f32; 3] = [17.0 / 255.0, 25.0 / 255.0, 61.0 / 255.0];
 const MODES: [Mode; 3] = [Mode::Lubang, Mode::Campur, Mode::Pudar];
+const GRAINS: [Grain; 3] = [Grain::Halus, Grain::Sedang, Grain::Kasar];
+
+fn grain_layer(g: Grain, mode: Mode, k: f32) -> Layer {
+    let mut l = Layer::grain(g);
+    l.mode = Some(mode);
+    l.threshold = Some(k);
+    l.amount = Some(k);
+    l
+}
 
 fn golden(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -298,7 +310,7 @@ fn band_identity(
         (img.rgb.clone(), img.alpha.clone())
     };
     let full = render(&fc, &fa, ow, oh, s);
-    let fch = io::checks(&full, ow, oh, s.dpi);
+    let fch = io::checks_for(&full, ow, oh, s.dpi, s.pure_colours());
     if !fch.ok() {
         bad.push(format!("{name}: full render checks {fch:?}"));
     }
@@ -585,3 +597,173 @@ fn old_ui_jobs_render_unchanged() {
     }
 }
 
+
+/// the looks grain is laid over: it is a texture, not a screen
+fn looks() -> Vec<(&'static str, Settings)> {
+    let base = Settings::default();
+    vec![
+        ("am", base.clone()),
+        ("fm", Settings { pattern: Pattern::Fm, ..base.clone() }),
+        ("interlock", Settings { pattern: Pattern::Interlock, ..base.clone() }),
+        ("gradasi", Settings { halftone_area: Some(0.5), ..base.clone() }),
+        ("tanpa-halftone", Settings { halftone_area: Some(0.0), ..base.clone() }),
+        ("titik-warna", Settings { true_dots: Some(TrueDots::default()), lpi: 12.0, ..base }),
+    ]
+}
+
+#[test]
+fn grain_prints_clean_over_every_screen() {
+    let black = load("in_art_black.png");
+    let white = load("in_art_white.png");
+    let mut bad = Vec::new();
+    let mut k = 0;
+    for (look, ls) in looks() {
+        for (shirt, img) in [(Shirt::Hitam, &black), (Shirt::Putih, &white), (Shirt::Warna(NAVY), &black)] {
+            // every size x mode twice over the 18 cases, 600 dpi for some
+            let (g, mode) = (GRAINS[k % 3], MODES[(k / 3) % 3]);
+            let dpi = if k % 4 == 0 { 600.0 } else { 300.0 };
+            k += 1;
+            let (ow, oh) = ((img.w as f64 * dpi / 300.0) as usize, (img.h as f64 * dpi / 300.0) as usize);
+            let (c, a) = resize::premul_resize(&img.rgb, &img.alpha, img.w, img.h, ow, oh);
+            let plain = Settings { shirt, dpi, ..ls.clone() };
+            let s = Settings { distress: vec![grain_layer(g, mode, 0.25)], ..plain.clone() };
+            let o1 = render(&c, &a, ow, oh, &s);
+            let o2 = render(&c, &a, ow, oh, &s);
+            let base = render(&c, &a, ow, oh, &plain);
+            let name = format!("{look} {} {} {shirt:?} {dpi}", g.name(), mode.name());
+            // true-colour looks print the design's own colours (not counted as impure)
+            let ch = io::checks_for(&o1, ow, oh, dpi, s.pure_colours());
+            if !ch.ok() {
+                bad.push(format!("{name}: checks {ch:?}"));
+            }
+            if o1 != o2 {
+                bad.push(format!("{name}: not deterministic"));
+            }
+            if o1 == base {
+                bad.push(format!("{name}: grain changed nothing"));
+            }
+            let ink = |o: &[u8]| o.chunks_exact(4).filter(|p| p[3] == 255).count();
+            if ink(&o1) >= ink(&base) {
+                bad.push(format!("{name}: no ink worn ({} vs {})", ink(&o1), ink(&base)));
+            }
+            let more = (0..ow * oh).filter(|&p| o1[p * 4 + 3] == 255 && base[p * 4 + 3] != 255).count();
+            if mode == Mode::Lubang && more > 0 {
+                bad.push(format!("{name}: {more} px gained ink"));
+            }
+            println!("{name:40} ink {} -> {}", ink(&base), ink(&o1));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn grain_strength_and_size() {
+    // more strength, more worn; the worn share follows the strength; a coarser grain
+    // makes fewer, bigger holes
+    let img = load("in_art_black.png");
+    let ink = |o: &[u8]| o.chunks_exact(4).filter(|p| p[3] == 255).count() as f64;
+    let base = ink(&render(&img.rgb, &img.alpha, img.w, img.h, &settings(Shirt::Hitam, 300.0, Pattern::Am, vec![])));
+    for g in GRAINS {
+        let mut last = base;
+        for k in [0.1, 0.2, 0.35] {
+            let o = render(&img.rgb, &img.alpha, img.w, img.h, &settings(Shirt::Hitam, 300.0, Pattern::Am, vec![grain_layer(g, Mode::Lubang, k)]));
+            let now = ink(&o);
+            let worn = 1.0 - now / base;
+            println!("{} {k}: worn {:.1} %", g.name(), worn * 100.0);
+            assert!(now < last, "{g:?} {k}");
+            assert!(worn > 0.3 * k as f64 && worn < 1.6 * k as f64, "{g:?} {k}: worn {worn}");
+            last = now;
+        }
+    }
+    // solid ink (no halftone): count the holes per area for each size
+    let holes = |g: Grain| {
+        let s = Settings { halftone_area: Some(0.0), ..settings(Shirt::Hitam, 300.0, Pattern::Am, vec![grain_layer(g, Mode::Lubang, 0.2)]) };
+        let o = render(&img.rgb, &img.alpha, img.w, img.h, &s);
+        // holes = runs of no ink inside ink along the rows
+        let mut n = 0;
+        for y in 0..img.h {
+            let row = &o[y * img.w * 4..(y + 1) * img.w * 4];
+            for x in 1..img.w - 1 {
+                if row[x * 4 + 3] == 0 && row[(x - 1) * 4 + 3] == 255 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let (h, s, k) = (holes(Grain::Halus), holes(Grain::Sedang), holes(Grain::Kasar));
+    println!("hole runs: halus {h} sedang {s} kasar {k}");
+    assert!(h > s && s > k, "{h} {s} {k}");
+}
+
+#[test]
+fn grain_bands_and_windows_match_full_render() {
+    let black = load("in_art_black.png");
+    let white = load("in_art_white.png");
+    let tex = format!("{}{}", distress::LIB_PREFIX, library::names()[0]);
+    let mut rng = Lcg(31);
+    let mut bad = Vec::new();
+    for (i, g) in GRAINS.into_iter().enumerate() {
+        for (j, mode) in MODES.into_iter().enumerate() {
+            let mut l = grain_layer(g, mode, 0.3);
+            // zoom, an offset and invert move / change the grain
+            l.zoom = Some([1.0, 0.7, 1.6][j]);
+            l.offset_mm = Some([2.5 * i as f64, -1.5]);
+            l.invert = Some((i + j) % 2 == 1);
+            let (shirt, img, dpi, pat, ha) = [
+                (Shirt::Hitam, &black, 300.0, Pattern::Am, None),
+                (Shirt::Putih, &white, 600.0, Pattern::Fm, None),
+                (Shirt::Warna(NAVY), &black, 300.0, Pattern::Interlock, Some(0.0)),
+            ][(i + j) % 3];
+            let s = Settings { halftone_area: ha, ..settings(shirt, dpi, pat, vec![l.clone()]) };
+            let (ow, oh) = ((img.w as f64 * dpi / 300.0) as usize, (img.h as f64 * dpi / 300.0) as usize);
+            bad.extend(band_identity(&format!("grain {} {} {shirt:?} {dpi}", g.name(), mode.name()), img, ow, oh, &s, &mut rng));
+        }
+    }
+    // grain stacked with an image texture
+    let s = settings(Shirt::Hitam, 300.0, Pattern::Am, vec![grain_layer(Grain::Sedang, Mode::Campur, 0.2), tex_layer(&tex, Mode::Lubang)]);
+    bad.extend(band_identity("grain + tekstur", &black, black.w, black.h, &s, &mut rng));
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn grain_regression_hashes() {
+    let img = load("in_art_black.png");
+    let mut got = Vec::new();
+    for (k, g) in GRAINS.into_iter().enumerate() {
+        let s = settings(Shirt::Hitam, 300.0, Pattern::Am, vec![grain_layer(g, MODES[k], 0.25)]);
+        got.push(sha(&render(&img.rgb, &img.alpha, img.w, img.h, &s))[..16].to_string());
+    }
+    if printing() {
+        println!("GRAIN_REGRESSION = {got:?}");
+        return;
+    }
+    assert_eq!(got, GRAIN_REGRESSION, "grain regression hashes");
+}
+
+const GRAIN_REGRESSION: [&str; 3] = ["24df79f379d4a22a", "f95f0a4265e2b924", "806dd2ebabc3f229"];
+
+#[test]
+fn grain_wears_the_sablon_films() {
+    // the same grain holes through every film (underbase included); a fade lowers the
+    // coverage; the films stay clean and the separation deterministic
+    let img = load("in_art_black.png");
+    let p = Prepared { w: img.w, h: img.h, pre_w: img.w, src_box: [0, 0, img.w, img.h], rgb: img.rgb.clone(), alpha: img.alpha.clone(), bg: None, bg_used: None, solid: None, spot_edit: None };
+    let sep = SepSettings::default();
+    let plain = settings(Shirt::Hitam, 300.0, Pattern::Am, vec![]);
+    let a = separate(&p, &plain, &sep);
+    for mode in MODES {
+        let s = settings(Shirt::Hitam, 300.0, Pattern::Am, vec![grain_layer(Grain::Sedang, mode, 0.25)]);
+        let v = separate(&p, &s, &sep);
+        let v2 = separate(&p, &s, &sep);
+        assert_eq!(v.films.len(), a.films.len(), "{mode:?}");
+        assert_eq!(v.preview, v2.preview, "{mode:?}: deterministic");
+        assert!(v.preview.chunks_exact(4).all(|q| q[3] == 0 || q[3] == 255), "{mode:?}: no semi-transparent pixel");
+        let total = |r: &studiozea_engine::sablon::Separation| r.films.iter().map(|f| f.bits.coverage() as f64).sum::<f64>();
+        println!("{mode:?}: films {} coverage {:.3} -> {:.3}", v.films.len(), total(&a), total(&v));
+        assert!(total(&v) < 0.97 * total(&a), "{mode:?}: grain wore nothing");
+        for (fa, fv) in a.films.iter().zip(&v.films) {
+            assert_eq!((fa.role, fa.ink.rgb), (fv.role, fv.ink.rgb), "{mode:?}: same inks");
+        }
+    }
+}

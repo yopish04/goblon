@@ -234,6 +234,12 @@ impl Plan {
         &self.src
     }
 
+    /// the same prepared design at the same size with other settings (the plain print
+    /// of a vintage job: `distress::plain`)
+    pub fn with_settings(&self, settings: Settings) -> Plan {
+        Plan::from_arc(self.src.clone(), self.w, self.h, settings)
+    }
+
     /// prepared (resized, continuous tone) window at print resolution
     pub fn prepared(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> (Vec<f32>, Vec<f32>) {
         match &self.resizer {

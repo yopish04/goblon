@@ -361,6 +361,13 @@ input[type=color] { width: 36px; height: 24px; border: 1px solid var(--line); ba
 .pat.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
 .pat img, .patph { display: block; width: 100%; aspect-ratio: 2 / 1; border-radius: 3px; background: #0d0d0f; }
 .texname { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+/* vintage grain: use it or not, its type, a preview of 2 x 2 cm (white ink, the shirt in the specks) */
+.grainuse { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; }
+.grainuse input { margin: 0; flex: none; }
+.grainprev { width: 34px; height: 34px; flex: none; border-radius: 6px; border: 1px solid var(--line); }
+/* export: the plain print with the vintage one */
+.dualout { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 12.5px; color: var(--text); cursor: pointer; user-select: none; }
+.dualout input { margin: 0; flex: none; }
 
 .batchlog { list-style: none; margin: 6px 0 0; padding: 0; max-height: 160px; overflow: auto; font-size: 12px; }
 .batchlog li { padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

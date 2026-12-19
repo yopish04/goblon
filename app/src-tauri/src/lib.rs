@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use studiozea_engine::band::{tone_rgba, Overview, Packed, Plan};
 use studiozea_engine::light::box_light;
-use studiozea_engine::{dtf, io, screen_info, Job, Prepared, ScreenInfo, Shirt};
+use studiozea_engine::{distress, dtf, io, screen_info, Job, Prepared, ScreenInfo, Shirt};
 use tauri::{Emitter, Manager};
 
 // ---------------------------------------------------------------- language
@@ -837,19 +837,44 @@ struct Exported {
     w: usize,
     h: usize,
     checks: io::Checks,
+    /// the plain print saved next to a vintage one (`plain_path`)
+    plain: Option<PlainExported>,
 }
 
+#[derive(Serialize)]
+struct PlainExported {
+    path: String,
+    bytes: u64,
+    checks: io::Checks,
+}
+
+/// the plain ("biasa") print of a vintage plan: the same design and size without the
+/// texture layers, rendered band by band; None when `go` says stop
+fn render_plain(plan: &Plan, mut go: impl FnMut(f64) -> bool) -> Option<(Packed, io::Checks)> {
+    let plain = plan.with_settings(distress::plain(&plan.settings));
+    let h = plain.h.max(1) as f64;
+    studiozea_engine::band::render_packed(&plain, BAND_PX, |_, y1, _| go(y1 as f64 / h))
+}
+
+/// Save the finished print as PNG at `path`. With `plain_path` and a job with texture
+/// layers (vintage), the same print without them is rendered and saved there too: one
+/// export, a plain and a vintage file.
 #[tauri::command]
-async fn export_png(path: String, margin_mm: Option<f64>, state: State<'_>) -> Result<Exported, String> {
+async fn export_png(path: String, margin_mm: Option<f64>, plain_path: Option<String>, state: State<'_>) -> Result<Exported, String> {
     let margin_mm = margin_mm.unwrap_or(0.0);
     if !(margin_mm.is_finite() && (0.0..=100.0).contains(&margin_mm)) {
         return Err(tr!("Margin harus 0 sampai 100 mm", "Margin must be 0–100 mm"));
     }
     let rj = current(&state)?;
+    let plain_path = plain_path.filter(|_| distress::any_active(&rj.plan.settings));
+    if plain_path.as_ref().is_some_and(|p| std::path::Path::new(p) == std::path::Path::new(&path)) {
+        return Err(tr!("Nama file biasa dan vintage harus berbeda", "The plain and vintage files need different names"));
+    }
     let pb = PathBuf::from(&path);
     let pb2 = pb.clone();
     let rj2 = rj.clone();
-    let checks = tauri::async_runtime::spawn_blocking(move || -> Result<io::Checks, String> {
+    let plain2 = plain_path.clone();
+    let (checks, plain_checks) = tauri::async_runtime::spawn_blocking(move || -> Result<(io::Checks, Option<io::Checks>), String> {
         // wait for the render to finish
         let mut g = rj2.done.lock().unwrap();
         while g.is_none() {
@@ -860,9 +885,18 @@ async fn export_png(path: String, margin_mm: Option<f64>, state: State<'_>) -> R
         }
         let checks = g.unwrap();
         drop(g);
-        let p = rj2.packed.read().unwrap();
-        io::save_png_packed_margin(&p, &checks, rj2.dpi, &pb2, io::margin_px(margin_mm, rj2.dpi)).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
-        Ok(checks)
+        let pad = io::margin_px(margin_mm, rj2.dpi);
+        {
+            let p = rj2.packed.read().unwrap();
+            io::save_png_packed_margin(&p, &checks, rj2.dpi, &pb2, pad).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
+        }
+        let Some(pp) = plain2 else { return Ok((checks, None)) };
+        // one render at a time with the viewer's (memory)
+        let _one = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (packed, pc) = render_plain(&rj2.plan, |_| !rj2.cancel.load(Ordering::Acquire))
+            .ok_or_else(|| tr!("Render dibatalkan (pengaturan berubah). Coba export lagi.", "Render cancelled (settings changed). Try the export again."))?;
+        io::save_png_packed_margin(&packed, &pc, rj2.dpi, &PathBuf::from(&pp), pad).map_err(|e| tr!("Gagal menyimpan: {e}", "Cannot save: {e}"))?;
+        Ok((checks, Some(pc)))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -872,6 +906,11 @@ async fn export_png(path: String, margin_mm: Option<f64>, state: State<'_>) -> R
         w: rj.plan.w + 2 * io::margin_px(margin_mm, rj.dpi),
         h: rj.plan.h + 2 * io::margin_px(margin_mm, rj.dpi),
         checks,
+        plain: plain_path.zip(plain_checks).map(|(p, checks)| PlainExported {
+            bytes: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+            path: p,
+            checks,
+        }),
     })
 }
 
@@ -927,7 +966,9 @@ fn ai_factor(src_w: usize, width_cm: f64, dpi: f64) -> Option<upscale::Scale> {
 
 /// one image of a batch: open, prepare (automatic background, no crop / eraser), size
 /// (fixed width or fit in a box), optionally AI upscale a low-resolution source first,
-/// render band by band, save. Returns the output path.
+/// render band by band, save. With `plain` and texture layers in the job, the print is
+/// saved twice: `.._vintage` and, without the textures, `.._biasa`. Returns the output
+/// paths.
 #[allow(clippy::too_many_arguments)]
 fn batch_one(
     path: &std::path::Path,
@@ -936,11 +977,12 @@ fn batch_one(
     fit_cm: Option<[f64; 2]>,
     margin_mm: f64,
     suffix: &str,
+    plain: bool,
     ai: Option<(f32, &str)>,
     app: &tauri::AppHandle,
     cancel: &AtomicBool,
     mut on_frac: impl FnMut(&'static str, f64) + Send,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<PathBuf>, String> {
     let img = io::load_rgba8(path).map_err(|e| tr!("file rusak atau bukan gambar ({e:#})", "damaged file or not an image ({e:#})"))?;
     if img.w * img.h > MAX_SOURCE_PX {
         return Err(tr!("gambar terlalu besar ({:.0} Mpx, maksimal {})", "image too large ({:.0} MP, max. {})", (img.w * img.h) as f64 / 1e6, MAX_SOURCE_PX / 1_000_000));
@@ -986,8 +1028,11 @@ fn batch_one(
     }
     let s = &job.settings;
     let plan = Plan::from_arc(Arc::new(prep), w, h, s.clone());
+    let dual = plain && distress::any_active(&plan.settings);
+    // with the plain print the render is the first half of the work
+    let part = if dual { 0.5 } else { 1.0 };
     let res = studiozea_engine::band::render_packed(&plan, BAND_PX, |_, y1, _| {
-        on_frac("render", y1 as f64 / h as f64);
+        on_frac("render", part * y1 as f64 / h as f64);
         !cancel.load(Ordering::Acquire)
     });
     let Some((packed, checks)) = res else {
@@ -995,9 +1040,22 @@ fn batch_one(
     };
     let base: String = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "desain".into()).chars().take(100).collect();
     let name = format!("{base}_{:.0}x{:.0}cm{suffix}", w as f64 / s.dpi * 2.54, h as f64 / s.dpi * 2.54);
-    let out = free_path(out_dir, &name);
-    io::save_png_packed_margin(&packed, &checks, s.dpi, &out, io::margin_px(margin_mm, s.dpi)).map_err(|e| tr!("gagal menyimpan: {e}", "cannot save: {e}"))?;
-    Ok(out)
+    let pad = io::margin_px(margin_mm, s.dpi);
+    let save_err = |e: anyhow::Error| tr!("gagal menyimpan: {e}", "cannot save: {e}");
+    let out = free_path(out_dir, &if dual { format!("{name}_vintage") } else { name.clone() });
+    io::save_png_packed_margin(&packed, &checks, s.dpi, &out, pad).map_err(save_err)?;
+    if !dual {
+        return Ok(vec![out]);
+    }
+    drop(packed);
+    let (packed, checks) = render_plain(&plan, |f| {
+        on_frac("render", 0.5 + 0.5 * f);
+        !cancel.load(Ordering::Acquire)
+    })
+    .ok_or_else(|| "dibatalkan".to_string())?;
+    let out_plain = free_path(out_dir, &format!("{name}_biasa"));
+    io::save_png_packed_margin(&packed, &checks, s.dpi, &out_plain, pad).map_err(save_err)?;
+    Ok(vec![out, out_plain])
 }
 
 /// export many images with the same settings, one after the other (events
@@ -1011,10 +1069,12 @@ fn batch_export(
     fit_cm: Option<[f64; 2]>,
     margin_mm: Option<f64>,
     suffix: String,
+    plain: Option<bool>,
     ai: Option<f32>,
     ai_device: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    let plain = plain == Some(true);
     let ai_device = ai_device.unwrap_or_else(|| "otomatis".into());
     let margin_mm = margin_mm.unwrap_or(0.0);
     if ai.is_some_and(|d| !(d.is_finite() && (0.0..=1.0).contains(&d))) {
@@ -1058,7 +1118,7 @@ fn batch_export(
             let mut last = 0.0;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut phase = "";
-                batch_one(&pb, &dir, &job, fit_cm, margin_mm, &suffix, ai.map(|d| (d, ai_device.as_str())), &app, &BATCH_CANCEL, |st, f| {
+                batch_one(&pb, &dir, &job, fit_cm, margin_mm, &suffix, plain, ai.map(|d| (d, ai_device.as_str())), &app, &BATCH_CANCEL, |st, f| {
                     if st != phase || f - last >= 0.05 || f >= 1.0 {
                         (phase, last) = (st, f);
                         let _ = app.emit("batch-item", item(st, f, String::new()));
@@ -1069,7 +1129,9 @@ fn batch_export(
             match r {
                 Ok(out) => {
                     ok += 1;
-                    let _ = app.emit("batch-item", item("ok", 1.0, out.to_string_lossy().into_owned()));
+                    // the files saved, " + " between the vintage and the plain one
+                    let files: Vec<String> = out.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    let _ = app.emit("batch-item", item("ok", 1.0, files.join(" + ")));
                 }
                 Err(e) => {
                     if BATCH_CANCEL.load(Ordering::Acquire) {
@@ -1455,6 +1517,8 @@ struct SepJob {
     angle: f64,
     /// shirt colour (sRGB 0..1), for the print of some films only
     shirt: [f32; 3],
+    /// the separation settings (the plain films of a vintage job are made with them)
+    sep: sablon::SepSettings,
 }
 
 /// "sepv:1011..": the films shown (one digit per film), None for other kinds
@@ -1592,8 +1656,53 @@ fn sep_build(prep: &Arc<Prepared>, source_overview: Arc<OverviewPx>, job: &Job, 
         .iter()
         .map(|fm| FilmInfo { role: fm.role, rgb: fm.ink.rgb, opacity: fm.ink.opacity, coverage: fm.bits.coverage(), src: fm.src, angle: fm.angle, inverted: fm.inverted })
         .collect();
-    let sj = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt };
+    let sj = SepJob { gen, dpi, plan, source_overview, films: r.films, preview, preview_overview, lpi: sep.lpi, angle: sep.angle, shirt, sep: sep.clone() };
     Ok(Some((sj, infos, r.inks, r.base_after, r.delta_e, r.flat_colors)))
+}
+
+/// the plain ("biasa") films of a vintage separation: the same design, size, inks and
+/// separation settings without the texture layers
+fn sep_plain(sj: &SepJob) -> SepJob {
+    let plan = sj.plan.with_settings(distress::plain(&sj.plan.settings));
+    let (w, h) = (plan.w, plan.h);
+    let _one = SEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = plan.source();
+    let (rgb, alpha) = plan.prepared(0, 0, w, h);
+    let full = Prepared { w, h, pre_w: src.pre_w, src_box: src.src_box, rgb, alpha, bg: src.bg, bg_used: src.bg_used, solid: plan.solid(0, 0, w, h), spot_edit: plan.spot_edit(0, 0, w, h) };
+    let r = sablon::separate(&full, &plan.settings, &sj.sep);
+    drop(full);
+    SepJob {
+        gen: sj.gen,
+        dpi: sj.dpi,
+        plan,
+        source_overview: sj.source_overview.clone(),
+        films: r.films,
+        preview: io::Rgba8 { w, h, px: r.preview, has_alpha: true },
+        preview_overview: (Vec::new(), 0, 0),
+        lpi: sj.lpi,
+        angle: sj.angle,
+        shirt: sj.shirt,
+        sep: sj.sep.clone(),
+    }
+}
+
+/// the ink names (`names`, in the order of the vintage films `of`) for the plain films:
+/// the same role and ink; a film only the plain print has is named by its colour
+fn plain_names(plain: &[sablon::Film], of: &[sablon::Film], names: &[String]) -> Vec<String> {
+    let mut used = vec![false; of.len()];
+    plain
+        .iter()
+        .map(|f| {
+            let same = (0..of.len()).find(|&i| !used[i] && of[i].role == f.role && of[i].ink.rgb == f.ink.rgb);
+            match same.and_then(|i| names.get(i).map(|n| (i, n))) {
+                Some((i, n)) => {
+                    used[i] = true;
+                    n.clone()
+                }
+                None => format!("#{:02X}{:02X}{:02X}", f.ink.rgb[0], f.ink.rgb[1], f.ink.rgb[2]),
+            }
+        })
+        .collect()
 }
 
 /// make a separation the current one (tiles, export) unless a newer one is there
@@ -1845,10 +1954,21 @@ struct FilmOut {
 /// write the separation: the films with registration marks in a `margin_mm` border, the
 /// simulated print and an info page (inks, sizes, print order, notes), as separate PNG
 /// files, one ZIP, one PDF or one PSD (`out.format`) at `path` (its extension follows the
-/// format). `names` = the ink names in the user's language, film order. Returns the
-/// files written.
+/// format). `names` = the ink names in the user's language, film order. With
+/// `plain_path` and a separation with texture layers (vintage), the films without them
+/// are made and written there too. Returns the files written.
 #[tauri::command]
-async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Option<u32>, unique: Option<bool>, out: Option<FilmOut>, state: State<'_>) -> Result<Vec<String>, String> {
+#[allow(clippy::too_many_arguments)]
+async fn sep_export(
+    path: String,
+    names: Vec<String>,
+    margin_mm: f64,
+    gen: Option<u32>,
+    unique: Option<bool>,
+    out: Option<FilmOut>,
+    plain_path: Option<String>,
+    state: State<'_>,
+) -> Result<Vec<String>, String> {
     let sj = sep_job(&state)?;
     if gen.is_some_and(|g| g != sj.gen) {
         return Err(tr!("Separasi sudah diganti, ulangi", "The separation was replaced, try again"));
@@ -1856,10 +1976,23 @@ async fn sep_export(path: String, names: Vec<String>, margin_mm: f64, gen: Optio
     if !(margin_mm.is_finite() && (0.0..=50.0).contains(&margin_mm)) {
         return Err(tr!("Margin film harus 0 sampai 50 mm", "Film margin must be 0–50 mm"));
     }
+    let plain_path = plain_path.filter(|_| distress::any_active(&sj.plan.settings));
+    if plain_path.as_ref().is_some_and(|p| p == &path) {
+        return Err(tr!("Nama file biasa dan vintage harus berbeda", "The plain and vintage files need different names"));
+    }
     let out = out.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || write_sep(&sj, path, &names, margin_mm, unique == Some(true), &out))
-        .await
-        .map_err(|e| e.to_string())?
+    let unique = unique == Some(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut written = write_sep(&sj, path, &names, margin_mm, unique, &out)?;
+        if let Some(pp) = plain_path {
+            let plain = sep_plain(&sj);
+            let plain_names = plain_names(&plain.films, &sj.films, &names);
+            written.extend(write_sep(&plain, pp, &plain_names, margin_mm, unique, &out)?);
+        }
+        Ok(written)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// the registration marks in words
@@ -2222,7 +2355,7 @@ async fn gang_add(path: String, job: Option<Job>, app: tauri::AppHandle) -> Resu
                 let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("gang");
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let none = AtomicBool::new(false);
-                let out = batch_one(&src, &dir, job, None, 0.0, &format!("_{:.0}dpi", job.settings.dpi), None, &app, &none, |_, _| {})?;
+                let out = batch_one(&src, &dir, job, None, 0.0, &format!("_{:.0}dpi", job.settings.dpi), false, None, &app, &none, |_, _| {})?.swap_remove(0);
                 let d = gang::load_design(&out).map_err(|e| eng(format!("{e:#}")))?;
                 (out, d, Some(path.clone()))
             }
@@ -2416,6 +2549,7 @@ async fn test_sheet(kaos: String, dpi: f64, path: String) -> Result<Exported, St
         w,
         h,
         checks,
+        plain: None,
     })
 }
 
@@ -2619,6 +2753,40 @@ struct Swatch {
     shape: &'static str,
     /// PNG data URL: white ink (transparent elsewhere), 10-90 % tone ramp, ~6 cells wide
     thumb: String,
+}
+
+#[derive(Serialize)]
+struct GrainSwatch {
+    grain: &'static str,
+    /// PNG data URL: white ink with the worn specks transparent, 20 x 20 mm of the print
+    thumb: String,
+}
+
+/// previews of the vintage grain sizes at `strength` (the share worn, 0..1), made by
+/// the engine
+#[tauri::command]
+async fn grain_swatches(strength: Option<f64>) -> Result<Vec<GrainSwatch>, String> {
+    let k = strength.filter(|v| v.is_finite()).unwrap_or(0.2).clamp(0.0, 1.0);
+    tauri::async_runtime::spawn_blocking(move || grain_swatch_list(k)).await.map_err(|e| e.to_string())?
+}
+
+fn grain_swatch_list(k: f64) -> Result<Vec<GrainSwatch>, String> {
+    use base64::Engine as _;
+    const PX: usize = 120;
+    studiozea_engine::noise::Grain::ALL
+        .iter()
+        .map(|&g| {
+            let mut px = distress::grain_preview(g, k, 20.0, PX);
+            // worn = black: transparent, the shirt shows there
+            for p in px.chunks_exact_mut(4) {
+                if p[0] == 0 {
+                    p[3] = 0;
+                }
+            }
+            let png = io::encode_png(&px, PX, PX, 72.0).map_err(|e| e.to_string())?;
+            Ok(GrainSwatch { grain: g.name(), thumb: format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)) })
+        })
+        .collect()
 }
 
 /// pattern swatches by screen angle (its f64 bits; u64::MAX = the default angles)
@@ -2865,6 +3033,7 @@ pub fn run() {
             add_textures,
             remove_texture,
             pattern_swatches,
+            grain_swatches,
             load_config,
             save_config,
             save_project,
@@ -3062,6 +3231,78 @@ mod tests {
         let Err(e) = sep_from_file(dir.join("rusak.png").to_str().unwrap(), job.clone(), &sep, None, GEN.load(Ordering::Acquire)) else { panic!("damaged file accepted") };
         // (the message language is a global other tests switch)
         assert!(e.contains("rusak") || e.contains("damaged"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// one export, vintage + plain: the plain print and films are those of the job
+    /// without its texture layers, bit for bit, with the same ink names
+    #[test]
+    fn plain_print_and_films_of_a_vintage_job() {
+        use studiozea_engine::distress::{Layer, Mode};
+        use studiozea_engine::noise::Grain;
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engine/tests/data/muted_photo_colours.png");
+        let mut job = Job { width_cm: Some(12.0), ..Job::default() };
+        job.settings.dpi = 150.0;
+        let mut vj = job.clone();
+        let mut l = Layer::grain(Grain::Sedang);
+        l.mode = Some(Mode::Lubang);
+        l.threshold = Some(0.25);
+        l.amount = Some(0.25);
+        vj.settings.distress = vec![l];
+
+        // DTF: the plain render = a render of the job without the grain
+        let img = io::load_rgba8(&path).unwrap();
+        let prep = Arc::new(studiozea_engine::prepare_source_text(&img.to_loaded(), &vj, None));
+        let (w, h) = studiozea_engine::print_size(&prep, &vj);
+        let worn = Plan::from_arc(prep.clone(), w, h, vj.settings.clone());
+        assert!(distress::any_active(&worn.settings));
+        let png = |(p, c): (Packed, io::Checks)| io::png_packed_margin(&p, &c, 150.0, 0).unwrap();
+        let (mut seen, mut last) = (0, 0.0);
+        let plain = png(render_plain(&worn, |f| {
+            assert!(f >= last && f <= 1.0, "progress {last} -> {f}");
+            (seen, last) = (seen + 1, f);
+            true
+        })
+        .unwrap());
+        assert!(seen > 0 && (last - 1.0).abs() < 1e-9, "progress to the end");
+        let alone = png(studiozea_engine::band::render_packed(&Plan::from_arc(prep.clone(), w, h, job.settings.clone()), BAND_PX, |_, _, _| true).unwrap());
+        assert!(plain == alone, "the plain print differs from the job without texture");
+        let vintage = png(studiozea_engine::band::render_packed(&worn, BAND_PX, |_, _, _| true).unwrap());
+        assert!(vintage != plain, "the grain changes the print");
+        assert!(render_plain(&worn, |_| false).is_none(), "stops when asked");
+        assert!(!distress::any_active(&Plan::from_arc(prep, w, h, distress::plain(&vj.settings)).settings));
+
+        // sablon: the plain films = a separation without the grain, the same names
+        let sep = sablon::SepSettings::default();
+        let gen = GEN.load(Ordering::Acquire);
+        let p = path.to_str().unwrap();
+        let ((sj, ..), _, _) = sep_from_file(p, vj.clone(), &sep, None, gen).unwrap().unwrap();
+        let ((sa, ..), _, _) = sep_from_file(p, job.clone(), &sep, None, gen).unwrap().unwrap();
+        let pl = sep_plain(&sj);
+        assert_eq!(pl.films.len(), sa.films.len());
+        let n = sa.plan.w * sa.plan.h;
+        for (i, (a, b)) in pl.films.iter().zip(&sa.films).enumerate() {
+            assert_eq!((a.role, a.ink.rgb, a.angle), (b.role, b.ink.rgb, b.angle), "film {i}");
+            assert!((0..n).all(|q| a.bits.get(q) == b.bits.get(q)), "film {i}: plain differs from the separation without texture");
+        }
+        assert!(pl.preview.px == sa.preview.px, "the simulated print too");
+        // the vintage films: the same inks, fewer dots
+        let cov = |f: &[sablon::Film]| f.iter().map(|x| x.bits.coverage()).sum::<f32>();
+        assert!(cov(&sj.films) < cov(&pl.films), "{} vs {}", cov(&sj.films), cov(&pl.films));
+        let names: Vec<String> = (0..sj.films.len()).map(|i| format!("tinta {}", i + 1)).collect();
+        assert_eq!(plain_names(&pl.films, &sj.films, &names), names);
+        // a film only one of them has is named by its colour, the others keep theirs
+        assert_eq!(plain_names(&pl.films, &sj.films[1..], &names[1..])[0], format!("#{:02X}{:02X}{:02X}", pl.films[0].ink.rgb[0], pl.films[0].ink.rgb[1], pl.films[0].ink.rgb[2]));
+        let dir = std::env::temp_dir().join(format!("sz_plain_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = FilmOut::default();
+        let v = write_sep(&sj, dir.join("foto_vintage.zip").to_string_lossy().into_owned(), &names, 12.0, false, &out).unwrap();
+        let b = write_sep(&pl, dir.join("foto_biasa.zip").to_string_lossy().into_owned(), &names, 12.0, false, &out).unwrap();
+        // (FilmOut default: separate PNG files) two full sets side by side, nothing shared
+        assert!(v[0].ends_with("foto_vintage.png") && b[0].ends_with("foto_biasa.png"), "{v:?} {b:?}");
+        assert_eq!(v.len(), b.len());
+        assert!(b.iter().all(|f| f.contains("foto_biasa") && !v.contains(f)), "{b:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

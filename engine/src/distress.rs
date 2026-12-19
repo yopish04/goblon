@@ -5,7 +5,9 @@
 //!
 //! Textures come from the built-in library (`lib:<file name>`: every image in the
 //! repository folder `textures/`, embedded at build time, see `crate::library`) or
-//! from a file of the user (it stays on the user's computer).
+//! from a file of the user (it stays on the user's computer). The *grain* layer is a
+//! texture made by the engine itself (`noise::GrainField`): fine worn specks sized in
+//! mm, laid over any screen (AM, FM ...) or over solid colour like the other textures.
 //!
 //! Placement: by default the texture COVERS the whole print (aspect ratio kept,
 //! centred), then zoom, rotation, mirror and an offset move it; outside the texture
@@ -27,6 +29,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::dtf::mindot_px;
+use crate::noise::{Grain, GrainField};
 use crate::render::{Pattern, Settings};
 
 // ------------------------------------------------------------------ schema
@@ -36,6 +39,8 @@ use crate::render::{Pattern, Settings};
 pub enum Kind {
     /// texture image: built-in library (`lib:<name>`) or a file of the user
     Gambar,
+    /// vintage grain made by the engine (`Layer::grain` = size), no image needed
+    Grain,
     /// procedural looks of an earlier version (retak, bintik, gores, pudar): ignored
     #[serde(other)]
     Lama,
@@ -45,6 +50,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Gambar => "gambar",
+            Kind::Grain => "grain",
             Kind::Lama => "lama",
         }
     }
@@ -52,6 +58,7 @@ impl Kind {
     pub fn parse(s: &str) -> Option<Kind> {
         match s.trim().to_ascii_lowercase().as_str() {
             "gambar" | "tekstur" | "texture" => Some(Kind::Gambar),
+            "grain" | "butir" | "butiran" => Some(Kind::Grain),
             _ => None,
         }
     }
@@ -100,6 +107,9 @@ pub struct Layer {
     /// `lib:<file name>` (built-in) or an image file (PNG, JPG, TIFF incl. 1-bit, WebP, BMP)
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient::text")]
     pub path: Option<String>,
+    /// grain layers: speck size (halus | sedang | kasar; default sedang)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient::grain")]
+    pub grain: Option<Grain>,
     /// texture width on the print in mm; None = cover the whole print
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient::num")]
     pub scale_mm: Option<f64>,
@@ -137,6 +147,7 @@ pub struct Params {
     pub threshold: f64,
     pub amount: f64,
     pub path: Option<String>,
+    pub grain: Grain,
     pub scale_mm: Option<f64>,
     pub zoom: f64,
     pub angle: f64,
@@ -168,6 +179,7 @@ impl Layer {
             threshold: None,
             amount: None,
             path: Some(path.to_string()),
+            grain: None,
             scale_mm: None,
             zoom: None,
             angle: None,
@@ -177,6 +189,16 @@ impl Layer {
             offset_mm: None,
             seed: 0,
             print_mm: None,
+        }
+    }
+
+    /// a grain layer of this size with all defaults
+    pub fn grain(g: Grain) -> Layer {
+        Layer {
+            kind: Kind::Grain,
+            path: None,
+            grain: Some(g),
+            ..Layer::new("")
         }
     }
 
@@ -200,6 +222,7 @@ impl Layer {
             threshold: fin(self.threshold.map(f32_dec), 0.5, 0.0, 1.0),
             amount: fin(self.amount.map(f32_dec), 0.5, 0.0, 1.0),
             path: self.path.clone().filter(|p| !p.trim().is_empty()),
+            grain: self.grain.unwrap_or(Grain::Sedang),
             scale_mm: self
                 .scale_mm
                 .filter(|x| x.is_finite() && *x > 0.0)
@@ -218,12 +241,29 @@ impl Layer {
 impl Params {
     /// does this layer change anything at all?
     pub fn active(&self) -> bool {
-        self.kind == Kind::Gambar
-            && self.path.is_some()
-            && ((self.mode.holes() && self.threshold > 0.0) || (self.mode.fades() && self.amount > 0.0))
+        let source = match self.kind {
+            Kind::Gambar => self.path.is_some(),
+            Kind::Grain => true,
+            Kind::Lama => false,
+        };
+        source && ((self.mode.holes() && self.threshold > 0.0) || (self.mode.fades() && self.amount > 0.0))
     }
 
     pub fn describe(&self) -> String {
+        if self.kind == Kind::Grain {
+            return format!(
+                "grain {} {} kekuatan={} pudar={} zoom={} invert={} offset_mm={},{}{}",
+                self.grain.name(),
+                self.mode.name(),
+                self.threshold,
+                self.amount,
+                self.zoom,
+                self.invert,
+                self.offset_mm[0],
+                self.offset_mm[1],
+                if self.active() { "" } else { " (tidak aktif)" }
+            );
+        }
         let mut s = format!(
             "{} {} kekuatan={} pudar={} path={} {} zoom={} angle={} mirror={} invert={} tile={} offset_mm={},{}",
             self.kind.name(),
@@ -310,6 +350,13 @@ mod lenient {
         })
     }
 
+    pub fn grain<'de, D: Deserializer<'de>>(d: D) -> Result<Option<crate::noise::Grain>, D::Error> {
+        Ok(match Option::<Any>::deserialize(d)? {
+            Some(Any::S(s)) => crate::noise::Grain::parse(&s),
+            _ => None,
+        })
+    }
+
     pub fn mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Mode>, D::Error> {
         Ok(match Option::<Any>::deserialize(d)? {
             Some(Any::S(s)) => match s.trim().to_ascii_lowercase().as_str() {
@@ -357,6 +404,20 @@ pub fn layers(s: &Settings) -> Vec<Params> {
         .map(Layer::params)
         .filter(Params::active)
         .collect()
+}
+
+/// does any texture layer change the print (a "vintage" job)?
+pub fn any_active(s: &Settings) -> bool {
+    !layers(s).is_empty()
+}
+
+/// the same settings without texture layers: the plain ("biasa") print of a vintage
+/// job, from the same prepared design at the same size
+pub fn plain(s: &Settings) -> Settings {
+    Settings {
+        distress: Vec::new(),
+        ..s.clone()
+    }
 }
 
 /// any active layer that knocks holes (needs the extra halo and the dot-aware pass)
@@ -919,14 +980,44 @@ impl Placed {
 
 /// texture darkness of a window, None if the texture is unusable
 fn field(win: &Win, l: &Params) -> Option<Vec<f64>> {
-    let pl = Placed::new(l, win.dpi, win.w, win.h)?;
     let mut out = vec![0.0; win.w * win.h];
-    out.par_chunks_mut(win.w).enumerate().for_each(|(row, o)| {
-        for (x, v) in o.iter_mut().enumerate() {
-            *v = pl.at(win.ox + x, win.oy + row);
+    match l.kind {
+        Kind::Gambar => {
+            let pl = Placed::new(l, win.dpi, win.w, win.h)?;
+            out.par_chunks_mut(win.w).enumerate().for_each(|(row, o)| {
+                for (x, v) in o.iter_mut().enumerate() {
+                    *v = pl.at(win.ox + x, win.oy + row);
+                }
+            });
+        }
+        Kind::Grain => {
+            let g = GrainField::new(l.grain, l.zoom, win.dpi, l.offset_mm);
+            out.par_chunks_mut(win.w).enumerate().for_each(|(row, o)| {
+                for (x, v) in o.iter_mut().enumerate() {
+                    let r = g.at(win.ox + x, win.oy + row);
+                    *v = if l.invert { 1.0 - r } else { r };
+                }
+            });
+        }
+        Kind::Lama => return None,
+    }
+    Some(out)
+}
+
+/// preview of a grain layer at `strength` (share of worn area, 0..1): `px` x `px`
+/// pixels over a `mm` x `mm` square of the print, worn specks black on white (RGBA8)
+pub fn grain_preview(g: Grain, strength: f64, mm: f64, px: usize) -> Vec<u8> {
+    let f = GrainField::new(g, 1.0, px as f64 * 25.4 / mm, [0.0, 0.0]);
+    let cut = 1.0 - strength.clamp(0.0, 1.0);
+    let mut out = vec![255u8; px * px * 4];
+    out.par_chunks_mut(px * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..px {
+            if f.at(x, y) > cut {
+                row[x * 4..x * 4 + 3].fill(0);
+            }
         }
     });
-    Some(out)
+    out
 }
 
 /// the pixel window being rendered: size, absolute origin, print dpi
@@ -1469,5 +1560,31 @@ mod tests {
         assert_eq!(p.scale_mm, None);
         assert_eq!(p.threshold, 1.0);
         assert!(!p.active()); // no file
+        // grain: no file needed, the size from its name (unknown -> sedang)
+        let gr: Layer = serde_json::from_str(r#"{"kind":"grain","grain":"Kasar","mode":"campur","threshold":"0,2"}"#).unwrap();
+        let p = gr.params();
+        assert_eq!((p.kind, p.grain, p.mode, p.threshold), (Kind::Grain, Grain::Kasar, Mode::Campur, 0.2));
+        assert!(p.active());
+        assert!(p.describe().starts_with("grain kasar campur"));
+        let gr: Layer = serde_json::from_str(r#"{"kind":"butir","grain":"???","threshold":0}"#).unwrap();
+        assert_eq!(gr.params().grain, Grain::Sedang);
+        assert!(!gr.params().active()); // no strength
+        assert_eq!(Layer::grain(Grain::Halus).params().grain, Grain::Halus);
+        assert!(Layer::grain(Grain::Halus).params().active());
+        // round trip, and the grain size only in grain layers
+        let back: Layer = serde_json::from_str(&serde_json::to_string(&Layer::grain(Grain::Kasar)).unwrap()).unwrap();
+        assert_eq!(back, Layer::grain(Grain::Kasar));
+        assert!(!serde_json::to_string(&Layer::new("lib:x.jpg")).unwrap().contains("grain"));
+    }
+
+    #[test]
+    fn grain_preview_shows_the_strength() {
+        for g in Grain::ALL {
+            let px = grain_preview(g, 0.3, 12.0, 120);
+            assert_eq!(px.len(), 120 * 120 * 4);
+            let worn = px.chunks_exact(4).filter(|p| p[0] == 0).count() as f64 / (120.0 * 120.0);
+            assert!((worn - 0.3).abs() < 0.12, "{g:?}: {worn}");
+            assert!(px.chunks_exact(4).all(|p| p[3] == 255 && (p[0] == 0 || p[0] == 255)));
+        }
     }
 }
