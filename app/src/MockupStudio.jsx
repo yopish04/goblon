@@ -1,6 +1,7 @@
 // Mockup studio: the print as it comes out (the result preview, mixed in linear light) on
-// a T-shirt, front or back, at its real size in cm (realistic: rendered from a 3D shirt,
-// kaos3d.js; or drawn here), or on the user's own photo of a blank shirt. The print is
+// a garment (a T-shirt, a women's crop top, a tank top: mockup.js GARMENTS), front or
+// back, at its real size in cm (realistic: rendered from 3D clothes, kaos3d.js; the
+// T-shirt can also be drawn here), or on the user's own photo of a blank shirt. The print is
 // moved with the mouse or a finger; on a photo it is also sized (corner, pinch, wheel).
 // Saved as JPG or PNG (desktop: file dialog; web: a download). The settings are kept
 // (App.jsx: the config, idb.js: the photo and background picture) and an export can
@@ -12,16 +13,17 @@ import Icon from './icons.jsx'
 import { Help, Menu, Seg, fmt } from './ui.jsx'
 import { L } from './i18n.js'
 import { WEB } from './platform.js'
-import { KAOS_SIZES, PLACES, compose, hexRgb8, kaosScene, kaosShape, photoColour, photoRef, photoScene, placeOf, printLayer, realMaps, realScene } from './mockup.js'
-import { loadKaos3d } from './kaos3d.js'
+import { GARMENT_IDS, GARMENTS, compose, garmentOf, hexRgb8, kaosScene, photoColour, photoRef, photoScene, placeOf, placesOf, printLayer, realMaps, realScene, shapeOf, sizeOf } from './mockup.js'
+import { loadGarment3d } from './kaos3d.js'
 import { BG_COLOR, BG_IDS, BG_LIGHTS, BG_TEMPLATES, bgKey, bgOf, bgReady, templateReady } from './mockbg.js'
 import { idbGet, idbSet } from './idb.js'
 
 export const MOCK_DEFAULTS = {
-  src: 'kaos', // kaos | foto
-  look: 'real', // the shirt: real (rendered 3D shirt) | gambar (drawn)
+  src: 'kaos', // kaos (a garment) | foto
+  garment: 'kaos', // mockup.js GARMENTS
+  look: 'real', // the T-shirt: real (rendered 3D shirt) | gambar (drawn); the others are always real
   side: 'depan', // depan | belakang
-  size: 'L',
+  size: 'L', // a size of the garment (another garment's size: that garment's own, sizeOf)
   bg: 'terang', // mockbg.js BG_IDS: a light, a template, warna (bgColor) or gambar (bgImg)
   bgColor: BG_COLOR,
   fold: 0.8, // folds of the cloth, 0..1
@@ -33,15 +35,18 @@ export const MOCK_DEFAULTS = {
 }
 
 // ---------------------------------------------------------------- kept settings
-const KEEP = ['src', 'look', 'side', 'size', 'bg', 'bgColor', 'fold', 'format', 'at', 'pp']
+const KEEP = ['src', 'garment', 'look', 'side', 'size', 'bg', 'bgColor', 'fold', 'format', 'at', 'pp']
 const fin = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi
 const okAt = (side, a) =>
-  !!a && typeof a === 'object' && (typeof a.id === 'string' ? PLACES[side].some((p) => p[0] === a.id) : fin(a.x, -80, 80) && fin(a.y, -20, 120))
+  !!a &&
+  typeof a === 'object' &&
+  (typeof a.id === 'string' ? GARMENT_IDS.some((g) => placesOf(g, side).some((p) => p[0] === a.id)) : fin(a.x, -80, 80) && fin(a.y, -20, 120))
 const OK = {
   src: (v) => v === 'kaos' || v === 'foto',
+  garment: (v) => GARMENT_IDS.includes(v),
   look: (v) => v === 'real' || v === 'gambar',
   side: (v) => v === 'depan' || v === 'belakang',
-  size: (v) => KAOS_SIZES.some((k) => k[0] === v),
+  size: (v) => GARMENT_IDS.some((g) => garmentOf(g).sizes.some((k) => k[0] === v)),
   bg: (v) => BG_IDS.includes(v),
   bgColor: (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v),
   fold: (v) => fin(v, 0, 1),
@@ -128,8 +133,8 @@ const idOf = (c) => {
 /** where the print goes on the scene, canvas px; pos = its place in cm (shirt) */
 function rectOf(sc, m, pr) {
   if (sc.kind === 'kaos') {
-    const at = m.at[m.side] || { id: PLACES[m.side][0][0] }
-    const pos = at.id ? placeOf(m.side, at.id, sc.S, pr.w) : { x: at.x, y: at.y }
+    const at = m.at[m.side] || { id: placesOf(m.garment, m.side)[0][0] }
+    const pos = at.id ? placeOf(m.side, at.id, sc.S, pr.w, sc.garment) : { x: at.x, y: at.y }
     return { x: sc.m.ox + (pos.x - pr.w / 2) * sc.m.k, y: sc.m.oy + pos.y * sc.m.k, w: pr.w * sc.m.k, h: pr.h * sc.m.k, pos }
   }
   const im = sc.img
@@ -181,9 +186,12 @@ async function renderFile(m, good, pr, shirt, png, lpi) {
     const f = Math.min(1, EXPORT_PHOTO_MAX / Math.max(iw, ih))
     sc = photoScene(m.photo.img, Math.max(1, Math.round(iw * f)), Math.max(1, Math.round(ih * f)), { fold: m.fold })
   } else {
-    // the realistic shirt (the drawn one when its maps cannot be loaded)
-    const maps = m.look !== 'gambar' ? await loadKaos3d(m.side).catch(() => null) : null
-    const o = { side: m.side, size: m.size, shirt, bg: await bgReady(m), fold: m.fold }
+    // the realistic garment (the T-shirt: the drawn one when chosen, or when its maps
+    // cannot be loaded)
+    const g = garmentOf(m.garment)
+    const maps = m.look !== 'gambar' || !g.drawn ? await loadGarment3d(GARMENTS[m.garment] ? m.garment : 'kaos', m.side).catch(() => null) : null
+    if (!maps && !g.drawn) throw new Error(L(`${g.idn} 3D tidak bisa dimuat.`, `The 3D ${g.en.toLowerCase()} could not be loaded.`))
+    const o = { garment: maps ? maps.garment : 'kaos', side: m.side, size: sizeOf(maps ? m : { ...m, garment: 'kaos' }), shirt, bg: await bgReady(m), fold: m.fold }
     sc = maps ? realScene(realMaps(maps, EXPORT_KAOS), maps, EXPORT_KAOS, EXPORT_KAOS, o) : kaosScene(EXPORT_KAOS, EXPORT_KAOS, o)
   }
   const rect = rectOf(sc, m, pr)
@@ -210,14 +218,21 @@ export function mockPathOf(path, tag, ext) {
  * The mockup of a print with the studio's settings `m`, as an export saves it with the
  * print: `print` = the print as it looks over a shirt of colour `shirt` (hex; the shirt
  * of the mockup is that colour too), `cm` = its size {w, h} in cm, `lpi` its halftone.
- * {blob, ext, tag}: tag depan | belakang | foto (for the file name).
+ * {blob, ext, tag}: tag depan | belakang | foto, after the garment's id but for the
+ * T-shirt: croptop_depan (for the file name).
  */
 export async function renderMockup(m, print, shirt, cm, lpi) {
   const kaos = m.src !== 'foto' || !m.photo
   const png = m.format === 'png' || (kaos && m.bg === 'transparan')
   const blob = await renderFile(m, { canvas: print, shirt }, cm, shirt, png, lpi)
-  const tag = kaos ? (m.side === 'depan' ? L('depan', 'front') : L('belakang', 'back')) : L('foto', 'photo')
-  return { blob, ext: png ? 'png' : 'jpg', tag }
+  return { blob, ext: png ? 'png' : 'jpg', tag: mockTag(m) }
+}
+
+/** the mockup's part of its file name: depan | belakang | foto (the T-shirt), croptop_depan */
+function mockTag(m) {
+  if (m.src === 'foto' && m.photo) return L('foto', 'photo')
+  const side = m.side === 'depan' ? L('depan', 'front') : L('belakang', 'back')
+  return GARMENTS[m.garment] && m.garment !== 'kaos' ? `${m.garment}_${side}` : side
 }
 
 /** save a mockup (desktop: at `path`; web: offered as the download named like it) */
@@ -234,7 +249,7 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
   const [hover, setHover] = useState(false)
   const [info, setInfo] = useState(null) // what the chip says (the place while dragging)
   const [cloth, setCloth] = useState(null) // the photo's cloth colour under the print
-  const [real, setReal] = useState({}) // side -> the realistic shirt's maps, or 'fail'
+  const [real, setReal] = useState({}) // 'garment|side' -> the realistic garment's maps, or 'fail'
   const [tplTick, setTplTick] = useState(0) // a background template finished loading
   const live = useRef(null) // the place while dragging: {at} | {pp}
   const gest = useRef(null)
@@ -264,22 +279,25 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
 
   const pr = res && res.width_cm > 0 ? { w: res.width_cm, h: res.height_cm } : null
   const kaos = mock.src !== 'foto' || !mock.photo
-  const wantReal = kaos && mock.look !== 'gambar'
-  const realNow = wantReal ? real[mock.side] : undefined // maps | 'fail' | undefined (loading)
+  const gid = GARMENTS[mock.garment] ? mock.garment : 'kaos'
+  const gar = GARMENTS[gid]
+  const wantReal = kaos && (mock.look !== 'gambar' || !gar.drawn)
+  const realKey = `${gid}|${mock.side}`
+  const realNow = wantReal ? real[realKey] : undefined // maps | 'fail' | undefined (loading)
 
-  // the realistic shirt's maps, once per side (the drawn shirt shows meanwhile)
+  // the realistic garment's maps, once per garment and side (the drawn shirt shows meanwhile)
   useEffect(() => {
-    if (!wantReal || real[mock.side]) return undefined
+    if (!wantReal || real[realKey]) return undefined
     let on = true
-    const side = mock.side
-    loadKaos3d(side).then(
-      (maps) => on && setReal((r) => ({ ...r, [side]: maps })),
-      () => on && setReal((r) => ({ ...r, [side]: 'fail' })),
+    const [g, side] = realKey.split('|')
+    loadGarment3d(g, side).then(
+      (maps) => on && setReal((r) => ({ ...r, [realKey]: maps })),
+      () => on && setReal((r) => ({ ...r, [realKey]: 'fail' })),
     )
     return () => {
       on = false
     }
-  }, [wantReal, mock.side, real])
+  }, [wantReal, realKey, real])
 
   // a background template, once loaded, is drawn (meanwhile the light grey)
   useEffect(() => {
@@ -312,25 +330,28 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
     c.style.height = `${bx.ch}px`
     const K = C.current
     const foto = m.src === 'foto' && m.photo
-    const maps = !foto && m.look !== 'gambar' && rl[m.side] && rl[m.side] !== 'fail' ? rl[m.side] : null
+    const g = GARMENTS[m.garment] ? m.garment : 'kaos'
+    const mp = rl[`${g}|${m.side}`]
+    const maps = !foto && (m.look !== 'gambar' || !GARMENTS[g].drawn) && mp && mp !== 'fail' ? mp : null
+    const size = sizeOf(maps ? m : { ...m, garment: 'kaos' }) // the drawn shirt is a T-shirt
     const sk = foto
       ? `foto|${W}x${H}|${m.photo.id}|${m.fold}`
       : maps
-        ? `real|${W}x${H}|${m.side}|${m.size}|${sh}|${bgKey(m)}`
-        : `kaos|${W}x${H}|${m.side}|${m.size}|${sh}|${bgKey(m)}|${m.fold}`
+        ? `real|${W}x${H}|${g}|${m.side}|${size}|${sh}|${bgKey(m)}`
+        : `kaos|${W}x${H}|${m.side}|${size}|${sh}|${bgKey(m)}|${m.fold}`
     if (K.sk !== sk) {
       if (maps) {
-        // the maps at the view's size: made again only for another side or view size
+        // the maps at the view's size: made again only for another garment, side or view size
         const n = Math.min(W, H)
-        const rk = `${m.side}|${n}`
+        const rk = `${g}|${m.side}|${n}`
         if (K.rmKey !== rk) {
           K.rm = null // the old ones can go before the new ones are made
           K.rm = realMaps(maps, n)
           K.rmKey = rk
         }
-        K.sc = realScene(K.rm, maps, W, H, { side: m.side, size: m.size, shirt: sh, bg: bgOf(m) })
+        K.sc = realScene(K.rm, maps, W, H, { garment: g, side: m.side, size, shirt: sh, bg: bgOf(m) })
       } else {
-        K.sc = foto ? photoScene(m.photo.img, W, H, { fold: m.fold }) : kaosScene(W, H, { side: m.side, size: m.size, shirt: sh, bg: bgOf(m), fold: m.fold })
+        K.sc = foto ? photoScene(m.photo.img, W, H, { fold: m.fold }) : kaosScene(W, H, { side: m.side, size, shirt: sh, bg: bgOf(m), fold: m.fold })
       }
       K.sk = sk
       K.refKey = null
@@ -556,8 +577,7 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
     if (!good || !pr) return
     const ext = png ? 'png' : 'jpg'
     const base = String(name || 'desain').replace(/\.[^.]+$/, '')
-    const tag = kaos ? (mock.side === 'depan' ? L('depan', 'front') : L('belakang', 'back')) : L('foto', 'photo')
-    const p = await save({ defaultPath: `${base}_mockup_${tag}.${ext}`, filters: [{ name: ext.toUpperCase(), extensions: png ? ['png'] : ['jpg', 'jpeg'] }] })
+    const p = await save({ defaultPath: `${base}_mockup_${mockTag(mock)}.${ext}`, filters: [{ name: ext.toUpperCase(), extensions: png ? ['png'] : ['jpg', 'jpeg'] }] })
     if (!p) return
     setSaving(true)
     try {
@@ -574,25 +594,35 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
 
   // ---------------------------------------------------------------- the bar
   const side = mock.side
-  const places = PLACES[side]
+  const places = placesOf(gid, side)
   const cur = mock.at[side]
-  const shape = kaosShape(mock.size)
+  const curId = cur?.id ? (places.some((p) => p[0] === cur.id) ? cur.id : places[0][0]) : ''
+  const size = sizeOf(mock)
+  const shape = shapeOf(gid, size)
+  const garName = L(gar.idn, gar.en)
+  // another garment keeps the size when it has it, else takes its own usual size
+  const setGarment = (v) => setMock((mk) => ({ ...mk, garment: v, size: sizeOf({ ...mk, garment: v }) }))
   const clothHex = cloth ? clothShirt(cloth) : null
   const shirtLab = lab(hexRgb8(shirt))
   const clothOff = !kaos && cloth && good && Math.hypot(...lab(hexRgb8(clothHex)).map((v, i) => v - shirtLab[i])) > 14
   const wide = kaos && pr && pr.w > shape.W - 4
+  // past the hem: the print's bottom below the garment's (a crop top is short)
+  const long = kaos && pr && info && Number.isFinite(info.y) && info.y + (side === 'depan' ? shape.fd : shape.bd) + pr.h > shape.Lb - 1
   return (
     <div className="mockstudio">
       <div className="toolbar sub mockbar">
         <Icon name="shirt" />
-        <Seg value={kaos ? 'kaos' : 'foto'} onChange={setSrc} options={[['kaos', L('Kaos', 'Shirt')], ['foto', L('Foto sendiri', 'Own photo')]]} />
+        <Seg value={kaos ? 'kaos' : 'foto'} onChange={setSrc} options={[['kaos', L('Pakaian', 'Garment')], ['foto', L('Foto sendiri', 'Own photo')]]} />
         {kaos ? (
           <>
-            <Seg value={side} onChange={(v) => setMock((mk) => ({ ...mk, side: v }))} options={[['depan', L('Depan', 'Front')], ['belakang', L('Belakang', 'Back')]]} />
-            <select className="mocksz" value={mock.size} title={L('Ukuran kaos (lebar dada × panjang badan)', 'Shirt size (chest width × body length)')} onChange={(e) => setMock((mk) => ({ ...mk, size: e.target.value }))}>
-              {KAOS_SIZES.map(([n, w, l]) => <option key={n} value={n}>{n} · {w}×{l} cm</option>)}
+            <select className="mockgar" value={gid} title={`${L('Jenis pakaian', 'Garment')}: ${garName}`} aria-label={L('Jenis pakaian', 'Garment')} onChange={(e) => setGarment(e.target.value)}>
+              {GARMENT_IDS.map((id) => <option key={id} value={id} title={L(GARMENTS[id].idn, GARMENTS[id].en)}>{L(...GARMENTS[id].short)}</option>)}
             </select>
-            <select value={cur?.id || ''} title={L('Posisi cetakan; geser di gambar untuk posisi lain', 'Where the print goes; drag it on the picture for another place')}
+            <Seg value={side} onChange={(v) => setMock((mk) => ({ ...mk, side: v }))} options={[['depan', L('Depan', 'Front')], ['belakang', L('Belakang', 'Back')]]} />
+            <select className="mocksz" value={size} title={L(`Ukuran ${gar.idn.toLowerCase()} (lebar dada × panjang badan)`, `${gar.en} size (chest width × body length)`)} onChange={(e) => setMock((mk) => ({ ...mk, size: e.target.value }))}>
+              {gar.sizes.map(([n, w, l]) => <option key={n} value={n}>{n} · {w}×{l} cm</option>)}
+            </select>
+            <select value={curId} title={L('Posisi cetakan; geser di gambar untuk posisi lain', 'Where the print goes; drag it on the picture for another place')}
               onChange={(e) => setMock((mk) => ({ ...mk, at: { ...mk.at, [side]: { id: e.target.value } } }))}>
               {places.map(([id, , , idn, en]) => <option key={id} value={id}>{L(idn, en)}</option>)}
               {!cur?.id && <option value="">{L('Digeser sendiri', 'Moved by hand')}</option>}
@@ -618,7 +648,7 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
           </>
         )}
         <Menu icon="eye" title={L('Tampilan mockup', 'Mockup look')} align="right">
-          {kaos && (<>
+          {kaos && gar.drawn && (<>
             <p className="menuhead">{L('Kaos', 'Shirt')}</p>
             <div className="menuseg">
               <Seg value={mock.look === 'gambar' ? 'gambar' : 'real'} onChange={(v) => setMock((mk) => ({ ...mk, look: v }))} options={[['real', L('Realistis (3D)', 'Realistic (3D)')], ['gambar', L('Gambar', 'Drawn')]]} />
@@ -665,12 +695,12 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
           </div>
           <p className="menunote wrap">{kaos
             ? (wantReal
-              ? L(`Kaos ${EXPORT_KAOS} × ${EXPORT_KAOS} px, dirender dari kaos 3D (ukuran L; ukuran lain: cetakan diskalakan menurut lebar dada). Cetakan mengikuti lipatan dan cahaya kain. Titik halftone dicampur seperti dilihat mata, jadi warna di mockup tidak turun.`, `Shirt ${EXPORT_KAOS} × ${EXPORT_KAOS} px, rendered from a 3D shirt (size L; other sizes: the print is scaled by the chest width). The print follows the folds and light of the cloth. Halftone dots are mixed as the eye mixes them, so the colours in the mockup do not drop.`)
+              ? L(`${gar.idn} ${EXPORT_KAOS} × ${EXPORT_KAOS} px, dirender dari pakaian 3D (ukuran ${gar.ref}; ukuran lain: cetakan diskalakan menurut lebar dada). Cetakan mengikuti lipatan dan cahaya kain. Titik halftone dicampur seperti dilihat mata, jadi warna di mockup tidak turun.`, `${gar.en} ${EXPORT_KAOS} × ${EXPORT_KAOS} px, rendered from a 3D garment (size ${gar.ref}; other sizes: the print is scaled by the chest width). The print follows the folds and light of the cloth. Halftone dots are mixed as the eye mixes them, so the colours in the mockup do not drop.`)
               : L(`Kaos ${EXPORT_KAOS} × ${EXPORT_KAOS} px. Titik halftone dicampur seperti dilihat mata, jadi warna di mockup tidak turun.`, `Shirt ${EXPORT_KAOS} × ${EXPORT_KAOS} px. Halftone dots are mixed as the eye mixes them, so the colours in the mockup do not drop.`))
             : L('Ukuran foto aslinya (paling besar 3600 px). Lipatan dan bayangan diambil dari foto.', 'The photo’s own size (at most 3600 px). Folds and shading come from the photo.')}</p>
         </Menu>
         <Help text={kaos
-          ? L('Mockup memakai hasil cetak yang sebenarnya, dalam ukuran cm aslinya di kaos ukuran yang dipilih. Geser cetakan di gambar (dekat garis tengah otomatis menempel ke tengah). Ganti warna kaos = hasil cetak dibuat ulang untuk warna itu.', 'The mockup uses the actual print, at its real size in cm on the chosen shirt size. Drag the print on the picture (near the middle it snaps to the centre). Another shirt colour = the print is made again for that colour.')
+          ? L('Mockup memakai hasil cetak yang sebenarnya, dalam ukuran cm aslinya di pakaian dan ukuran yang dipilih (kaos, crop top wanita, lekbong). Geser cetakan di gambar (dekat garis tengah otomatis menempel ke tengah). Ganti warna pakaian = hasil cetak dibuat ulang untuk warna itu.', 'The mockup uses the actual print, at its real size in cm on the chosen garment and size (T-shirt, women’s crop top, tank top). Drag the print on the picture (near the middle it snaps to the centre). Another garment colour = the print is made again for that colour.')
           : L('Foto kaos polos milik Anda (tampak depan, rata). Geser cetakan; ubah ukurannya dengan titik di sudut, cubit dua jari, atau roda mouse. Lipatan dan bayangan kain di foto ikut ke cetakan.', 'Your own photo of a blank shirt (front, flat). Drag the print; size it with the corner dot, two fingers, or the mouse wheel. The folds and shading of the cloth in the photo carry over to the print.')} />
         <span className="grow" />
         <span className="mocksave">
@@ -686,16 +716,17 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
           <span className="mockinfo">
             {fmt(pr.w)} × {fmt(pr.h)} cm
             {kaos ? (
-              <><span className="wideonly"> · {L('kaos', 'shirt')} {mock.size} ({L('lebar', 'width')} {info.W} cm)</span> · {Math.abs(info.x) < 0.05 ? L('tengah', 'centred') : `${fmt(Math.abs(info.x))} cm ${L('dari tengah', 'off centre')}`} · {fmt(info.y)} cm {L('di bawah kerah', 'below the collar')}</>
+              <><span className="wideonly"> · {garName.toLowerCase()} {size} ({L('lebar', 'width')} {info.W} cm)</span> · {Math.abs(info.x) < 0.05 ? L('tengah', 'centred') : `${fmt(Math.abs(info.x))} cm ${L('dari tengah', 'off centre')}`} · {fmt(info.y)} cm {L('di bawah kerah', 'below the collar')}</>
             ) : (
               <> · {L('foto sendiri: ukuran diatur manual', 'own photo: size set by hand')}</>
             )}
-            {wide && <b className="warnc"> · {L('lebih lebar dari kaos', 'wider than the shirt')}</b>}
+            {wide && <b className="warnc"> · {L('lebih lebar dari pakaian', 'wider than the garment')}</b>}
+            {long && <b className="warnc"> · {L('melewati bawah pakaian', 'past the hem')}</b>}
           </span>
         )}
         {busy ? <span className="mockbusy">{L('Hasil cetak dibuat…', 'Making the print…')}</span>
-          : wantReal && !realNow ? <span className="mockbusy">{L('Memuat kaos realistis…', 'Loading the realistic shirt…')}</span>
-            : wantReal && realNow === 'fail' ? <span className="mocknote">{L('Kaos realistis tidak bisa dimuat; memakai kaos gambar.', 'The realistic shirt could not be loaded; using the drawn one.')}</span> : null}
+          : wantReal && !realNow ? <span className="mockbusy">{L(`Memuat ${gar.idn.toLowerCase()} 3D…`, `Loading the 3D ${gar.en.toLowerCase()}…`)}</span>
+            : wantReal && realNow === 'fail' ? <span className="mocknote">{L(`${gar.idn} 3D tidak bisa dimuat; memakai kaos gambar.`, `The 3D ${gar.en.toLowerCase()} could not be loaded; using the drawn shirt.`)}</span> : null}
         {!good && !busy && (
           <span className="mockempty">{L('Buka desain dulu: mockup memakai hasil cetaknya.', 'Open a design first: the mockup uses its print.')}</span>
         )}

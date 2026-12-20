@@ -58,6 +58,90 @@ export const PLACES = {
   ],
 }
 
+/**
+ * The clothes of the mockup studio, by id: names (Indonesian, English; `short` for the
+ * picker), sizes [name, chest width cm (laid flat),
+ * body length cm], `ref` the size its 3D model was made in (tools/mockup/kaos3d.py and
+ * pakaian3d.py), `neck` its front and back neck drop at that size (cm) and the places of
+ * a print on each side (as in PLACES: y below the neck seam). Only the T-shirt can also be
+ * drawn (`drawn`, the look 'gambar').
+ */
+export const GARMENTS = {
+  kaos: { idn: 'Kaos', en: 'T-shirt', short: ['Kaos', 'T-shirt'], sizes: KAOS_SIZES, ref: 'L', drawn: true, places: PLACES },
+  croptop: {
+    idn: 'Crop top wanita',
+    en: 'Women’s crop top',
+    short: ['Crop top', 'Crop top'],
+    sizes: [
+      ['S', 42, 40],
+      ['M', 45, 42],
+      ['L', 48, 44],
+      ['XL', 51, 46],
+    ],
+    ref: 'M',
+    neck: { fd: 8.8, bd: 2.0 },
+    places: {
+      depan: [
+        ['tengah', 0, 5, 'Dada tengah', 'Centre chest'],
+        ['kiri', 1, 4, 'Dada kiri', 'Left chest'],
+        ['kanan', -1, 4, 'Dada kanan', 'Right chest'],
+      ],
+      belakang: [
+        ['atas', 0, 3, 'Punggung atas', 'Upper back'],
+        ['tengah', 0, 6, 'Punggung tengah', 'Full back'],
+      ],
+    },
+  },
+  lekbong: {
+    idn: 'Lekbong (tanpa lengan)',
+    en: 'Tank top (sleeveless)',
+    short: ['Lekbong', 'Tank top'],
+    sizes: [
+      ['S', 46, 68],
+      ['M', 49, 71],
+      ['L', 52, 74],
+      ['XL', 55, 76],
+      ['XXL', 58, 78],
+    ],
+    ref: 'L',
+    neck: { fd: 13.8, bd: 3.2 },
+    places: {
+      depan: [
+        ['tengah', 0, 4, 'Dada tengah', 'Centre chest'],
+        ['kiri', 1, 3, 'Dada kiri', 'Left chest'],
+        ['kanan', -1, 3, 'Dada kanan', 'Right chest'],
+      ],
+      belakang: [
+        ['atas', 0, 4, 'Punggung atas', 'Upper back'],
+        ['tengah', 0, 8, 'Punggung tengah', 'Full back'],
+      ],
+    },
+  },
+}
+export const GARMENT_IDS = Object.keys(GARMENTS)
+export const garmentOf = (id) => GARMENTS[id] || GARMENTS.kaos
+/** the size of the studio's settings `m` on its garment (that garment's own size when it
+ *  has no such size) */
+export const sizeOf = (m) => {
+  const g = garmentOf(m.garment)
+  return g.sizes.some((z) => z[0] === m.size) ? m.size : g.ref
+}
+/** the places of a print on one side of a garment */
+export const placesOf = (garment, side) => {
+  const pl = garmentOf(garment).places
+  return pl[side] || pl.depan
+}
+
+/** a garment's shape at a size (cm): {W, Lb, fd, bd} (the T-shirt: all of kaosShape) */
+export function shapeOf(garment, sizeName) {
+  const g = GARMENTS[garment]
+  if (!g || g === GARMENTS.kaos) return kaosShape(sizeName)
+  const row = (n) => g.sizes.find((z) => z[0] === n)
+  const [, W, Lb] = row(sizeName) || row(g.ref)
+  const grow = (W - row(g.ref)[1]) / 6 // as the T-shirt's neck grows with the size
+  return { W, Lb, fd: g.neck.fd + grow * 0.3, bd: g.neck.bd }
+}
+
 /** the shirt's shape (cm; x from the middle, y down from the top of the shoulders at the
  *  neck): drawn from the chest width and length of a size */
 export function kaosShape(sizeName) {
@@ -78,8 +162,9 @@ export function kaosShape(sizeName) {
 }
 
 /** the place of a preset in cm (centre x, top y) for a print w cm wide */
-export function placeOf(side, id, shape, printW) {
-  const p = (PLACES[side] || PLACES.depan).find((q) => q[0] === id) || PLACES[side][0]
+export function placeOf(side, id, shape, printW, garment = 'kaos') {
+  const list = placesOf(garment, side)
+  const p = list.find((q) => q[0] === id) || list[0]
   const neck = side === 'depan' ? shape.fd : shape.bd
   // chest logos: centre about a fifth of the chest width from the middle
   const x = p[1] === 0 ? 0 : p[1] * Math.max(printW / 2 + 1, shape.W * 0.19)
@@ -656,7 +741,7 @@ export function kaosScene(W, H, o) {
   }
   // the print follows the folds a little: at most ~1.2 mm
   const { bx, by } = bend(grid, gw, gh, gs, 0.12 * k * fold)
-  return { kind: 'kaos', W, H, m, S, fab, mask, shade, base, bg, sheenK, gs, gw, gh, half: 0.5, bx, by }
+  return { kind: 'kaos', garment: 'kaos', W, H, m, S, fab, mask, shade, base, bg, sheenK, gs, gw, gh, half: 0.5, bx, by }
 }
 
 // ---------------------------------------------------------------- the realistic shirt
@@ -722,11 +807,12 @@ export function realMaps(maps, n) {
 }
 
 /**
- * The realistic shirt for a canvas of W x H px from realMaps(maps, min(W, H)): the
- * shirt in its colour on the backdrop, and what compose needs to lay a print onto it.
- * Other sizes than L: the same shirt with the print scaled by 52 cm / the size's chest
- * width (about the collar seam), so it shows how big the print is on that shirt.
- * o: {side, size, shirt (hex), bg}
+ * The realistic garment for a canvas of W x H px from realMaps(maps, min(W, H)): the
+ * garment in its colour on the backdrop, and what compose needs to lay a print onto it.
+ * Other sizes than the one it was rendered in: the same garment with the print scaled by
+ * that size's chest width / this size's (about the neck seam), so it shows how big the
+ * print is on that size.
+ * o: {garment, side, size, shirt (hex), bg}
  */
 export function realScene(rm, maps, W, H, o) {
   const n = rm.n
@@ -735,8 +821,8 @@ export function realScene(rm, maps, W, H, o) {
   const fr = maps.meta.frame
   const kL = n / fr.side
   const mL = { k: kL, ox: offX - fr.x0 * kL, oy: offY - fr.y0 * kL } // render cm -> px
-  const S = kaosShape(o.size)
-  const SL = kaosShape('L')
+  const S = shapeOf(o.garment, o.size)
+  const SL = shapeOf(o.garment, garmentOf(o.garment).ref)
   const ks = maps.meta.shape.W / S.W
   const neck = (q) => (o.side === 'depan' ? q.fd : q.bd)
   const m = { k: kL * ks, ox: mL.ox, oy: mL.oy + (neck(SL) - neck(S) * ks) * kL } // this size's cm -> px
@@ -768,7 +854,7 @@ export function realScene(rm, maps, W, H, o) {
       base[q + 3] = clear ? Math.round(255 * a) : 255
     }
   }
-  return { kind: 'kaos', real: true, W, H, m, mL, S, n, offX, offY, rm, A, fab, base, bg, clear, uv: maps.uv, R: maps.res }
+  return { kind: 'kaos', real: true, garment: o.garment, W, H, m, mL, S, n, offX, offY, rm, A, fab, base, bg, clear, uv: maps.uv, R: maps.res }
 }
 
 /** compose for the realistic shirt: each pixel of the printable cloth looks up its

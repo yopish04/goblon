@@ -1,29 +1,25 @@
-// The realistic shirt's maps, rendered from a 3D T-shirt by tools/mockup/kaos3d.py (see
-// there), loaded once per side when the mockup studio first needs them:
+// The realistic garments' maps, rendered from 3D clothes by tools/mockup/kaos3d.py (the
+// T-shirt) and pakaian3d.py (the others; see there), loaded once per garment and side
+// when the mockup studio first needs them. Per garment and side (<id>3d_<side>):
 //   *.json        size, frame (cm), how the maps are coded, and uv.data: the sewing
 //                 pattern's place (cm) every uv.step px, base64 of zlib of int16
 //                 differences along each row, the u rows then the v rows; value =
 //                 sum / uv.q + uv.o
 //   *_shade.webp  light on the cloth, sqrt-coded, 0..meta.shade.max (1 = middle of chest)
 //   *_gloss.webp  its sheen, sqrt-coded, 0..meta.gloss.max
-//   *_mask.png    R: shirt + shadow alpha for a black shirt, G: for a white one,
+//   *_mask.png    R: garment + shadow alpha for a black one, G: for a white one,
 //                 B: the share of the pixel where a print can go (the outside of the
 //                 panel facing up)
-import metaDepan from './assets/mockup/kaos3d_depan.json?url'
-import shadeDepan from './assets/mockup/kaos3d_depan_shade.webp?url'
-import glossDepan from './assets/mockup/kaos3d_depan_gloss.webp?url'
-import maskDepan from './assets/mockup/kaos3d_depan_mask.png?url'
-import metaBelakang from './assets/mockup/kaos3d_belakang.json?url'
-import shadeBelakang from './assets/mockup/kaos3d_belakang_shade.webp?url'
-import glossBelakang from './assets/mockup/kaos3d_belakang_gloss.webp?url'
-import maskBelakang from './assets/mockup/kaos3d_belakang_mask.png?url'
+const URLS = import.meta.glob('./assets/mockup/*3d_*', { query: '?url', import: 'default', eager: true })
 
-const FILES = {
-  depan: { meta: metaDepan, shade: shadeDepan, gloss: glossDepan, mask: maskDepan },
-  belakang: { meta: metaBelakang, shade: shadeBelakang, gloss: glossBelakang, mask: maskBelakang },
+/** the files of a garment's side: {meta, shade, gloss, mask} (urls), or null */
+function filesOf(garment, side) {
+  const at = (end) => URLS[`./assets/mockup/${garment}3d_${side}${end}`]
+  const f = { meta: at('.json'), shade: at('_shade.webp'), gloss: at('_gloss.webp'), mask: at('_mask.png') }
+  return Object.values(f).every(Boolean) ? f : null
 }
 
-const cache = new Map() // side -> Promise of the maps
+const cache = new Map() // 'garment|side' -> Promise of the maps
 
 async function fetchOk(url) {
   const r = await fetch(url)
@@ -86,12 +82,14 @@ async function uvGrid(meta) {
   return { n, step: meta.uv.step, u: grid(0), v: grid(n * n) }
 }
 
-async function load(side) {
-  const f = FILES[side] || FILES.depan
+async function load(garment, side) {
+  const f = filesOf(garment, side)
+  if (!f) throw new Error(`no 3D maps for ${garment} ${side}`)
   const meta = await (await fetchOk(f.meta)).json()
   const n = meta.res
   const [shade, gloss, mask, uv] = await Promise.all([pixels(f.shade, n), pixels(f.gloss, n), pixels(f.mask, n), uvGrid(meta)])
   return {
+    garment,
     side,
     meta,
     res: n,
@@ -104,16 +102,17 @@ async function load(side) {
   }
 }
 
-/** the maps of one side (Promise); a failed load is tried again next time */
-export function loadKaos3d(side) {
-  if (!cache.has(side)) {
+/** the maps of one side of a garment (Promise); a failed load is tried again next time */
+export function loadGarment3d(garment, side) {
+  const key = `${garment}|${side}`
+  if (!cache.has(key)) {
     cache.set(
-      side,
-      load(side).catch((e) => {
-        cache.delete(side)
+      key,
+      load(garment, side).catch((e) => {
+        cache.delete(key)
         throw e
       }),
     )
   }
-  return cache.get(side)
+  return cache.get(key)
 }
