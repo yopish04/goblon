@@ -58,14 +58,35 @@ export const PLACES = {
   ],
 }
 
+/** hoodies (pullover and zip-up): [name, chest width cm (laid flat), body length cm] */
+const HOODIE_SIZES = [
+  ['S', 52, 66],
+  ['M', 55, 68],
+  ['L', 58, 70],
+  ['XL', 61, 72],
+  ['XXL', 64, 74],
+]
+const HOODIE_PLACES = {
+  depan: [
+    ['tengah', 0, 7, 'Dada tengah', 'Centre chest'],
+    ['kiri', 1, 5, 'Dada kiri', 'Left chest'],
+    ['kanan', -1, 5, 'Dada kanan', 'Right chest'],
+  ],
+  belakang: [
+    ['atas', 0, 5, 'Punggung atas', 'Upper back'],
+    ['tengah', 0, 10, 'Punggung tengah', 'Full back'],
+  ],
+}
+
 /**
  * The clothes of the mockup studio, by id: names (Indonesian, English; `short` for the
  * picker), sizes [name, chest width cm (laid flat),
  * body length cm], `ref` the size its 3D model was made in (tools/mockup/kaos3d.py and
  * pakaian3d.py), `neck` its front and back neck drop at that size (cm), `band` the rib
- * waistband at the bottom where no print goes (cm) and the places of a print on each side
- * (as in PLACES: y below the neck seam). Only the T-shirt can also be drawn (`drawn`, the
- * look 'gambar').
+ * waistband at the bottom where no print goes (cm), `pocket` the top of a front pocket above
+ * the hem (cm), `zip` half the width of a front zip (cm) and the places of a print on each
+ * side (as in PLACES: y below the neck seam). Only the T-shirt can also be drawn (`drawn`,
+ * the look 'gambar').
  */
 export const GARMENTS = {
   kaos: { idn: 'Kaos', en: 'T-shirt', short: ['Kaos', 'T-shirt'], sizes: KAOS_SIZES, ref: 'L', drawn: true, places: PLACES },
@@ -153,6 +174,30 @@ export const GARMENTS = {
       ],
     },
   },
+  hoodie: {
+    idn: 'Hoodie',
+    en: 'Hoodie',
+    short: ['Hoodie', 'Hoodie'],
+    sizes: HOODIE_SIZES,
+    ref: 'L',
+    neck: { fd: 9.0, bd: 2.6 },
+    band: 7,
+    pocket: 27,
+    places: HOODIE_PLACES,
+  },
+  zipper: {
+    idn: 'Jaket zipper (hoodie)',
+    en: 'Zip-up hoodie',
+    short: ['Jaket zip', 'Zip hoodie'],
+    sizes: HOODIE_SIZES,
+    ref: 'L',
+    neck: { fd: 9.0, bd: 2.6 },
+    band: 7,
+    pocket: 27,
+    zip: 1.3,
+    // the zip runs down the middle of the front: prints go on the chest beside it
+    places: { depan: HOODIE_PLACES.depan.slice(1), belakang: HOODIE_PLACES.belakang },
+  },
 }
 export const GARMENT_IDS = Object.keys(GARMENTS)
 export const garmentOf = (id) => GARMENTS[id] || GARMENTS.kaos
@@ -202,8 +247,9 @@ export function placeOf(side, id, shape, printW, garment = 'kaos') {
   const list = placesOf(garment, side)
   const p = list.find((q) => q[0] === id) || list[0]
   const neck = side === 'depan' ? shape.fd : shape.bd
-  // chest logos: centre about a fifth of the chest width from the middle
-  const x = p[1] === 0 ? 0 : p[1] * Math.max(printW / 2 + 1, shape.W * 0.19)
+  // chest logos: centre about a fifth of the chest width from the middle, clear of a zip
+  const zip = side === 'depan' ? garmentOf(garment).zip || 0 : 0
+  const x = p[1] === 0 ? 0 : p[1] * Math.max(printW / 2 + 1 + zip, shape.W * 0.19)
   return { x, y: neck + p[2] }
 }
 

@@ -1,5 +1,5 @@
 // Mockup studio: the print as it comes out (the result preview, mixed in linear light) on
-// a garment (a T-shirt, a women's crop top, a tank top, a long-sleeve tee, a crewneck: mockup.js GARMENTS), front or
+// a garment (a T-shirt, a women's crop top, a tank top, a long-sleeve tee, a crewneck, hoodies: mockup.js GARMENTS), front or
 // back, at its real size in cm (realistic: rendered from 3D clothes, kaos3d.js; the
 // T-shirt can also be drawn here), or on the user's own photo of a blank shirt. The print is
 // moved with the mouse or a finger; on a photo it is also sized (corner, pinch, wheel).
@@ -607,7 +607,11 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
   const clothOff = !kaos && cloth && good && Math.hypot(...lab(hexRgb8(clothHex)).map((v, i) => v - shirtLab[i])) > 14
   const wide = kaos && pr && pr.w > shape.W - 4
   // past the hem: the print's bottom below the garment's (a crop top is short), or on a rib waistband
-  const long = kaos && pr && info && Number.isFinite(info.y) && info.y + (side === 'depan' ? shape.fd : shape.bd) + pr.h > shape.Lb - (gar.band || 1)
+  const bottom = kaos && pr && info && Number.isFinite(info.y) ? info.y + (side === 'depan' ? shape.fd : shape.bd) + pr.h : NaN
+  const long = bottom > shape.Lb - (gar.band || 1)
+  // a hoodie's front pocket; a zip hoodie's zip down the middle
+  const onPocket = !long && side === 'depan' && gar.pocket > 0 && bottom > shape.Lb - gar.pocket
+  const onZip = kaos && side === 'depan' && gar.zip > 0 && pr && info && Number.isFinite(info.x) && Math.abs(info.x) < pr.w / 2 + gar.zip
   return (
     <div className="mockstudio">
       <div className="toolbar sub mockbar">
@@ -627,9 +631,9 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
               {places.map(([id, , , idn, en]) => <option key={id} value={id}>{L(idn, en)}</option>)}
               {!cur?.id && <option value="">{L('Digeser sendiri', 'Moved by hand')}</option>}
             </select>
-            <span className="swatches" role="group" aria-label={L('Warna kaos', 'Shirt colour')}>
+            <span className="swatches" role="group" aria-label={L('Warna pakaian', 'Garment colour')}>
               {SWATCHES.map(([h, idn, en]) => (
-                <button key={h} type="button" className={h === shirt.toLowerCase() ? 'sw on' : 'sw'} style={{ background: h }} title={L(`Kaos ${idn.toLowerCase()} (hasil cetak dibuat ulang)`, `${en} shirt (the print is made again)`)} onClick={() => onShirt(h)} />
+                <button key={h} type="button" className={h === shirt.toLowerCase() ? 'sw on' : 'sw'} style={{ background: h }} title={L(`${gar.short[0]} ${idn.toLowerCase()} (hasil cetak dibuat ulang)`, `${en} ${gar.short[1].replace(/^(?!T-)./, (c) => c.toLowerCase())} (the print is made again)`)} onClick={() => onShirt(h)} />
               ))}
             </span>
           </>
@@ -700,7 +704,7 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
             : L('Ukuran foto aslinya (paling besar 3600 px). Lipatan dan bayangan diambil dari foto.', 'The photo’s own size (at most 3600 px). Folds and shading come from the photo.')}</p>
         </Menu>
         <Help text={kaos
-          ? L('Mockup memakai hasil cetak yang sebenarnya, dalam ukuran cm aslinya di pakaian dan ukuran yang dipilih (kaos, crop top wanita, lekbong, kaos lengan panjang, crewneck). Geser cetakan di gambar (dekat garis tengah otomatis menempel ke tengah). Ganti warna pakaian = hasil cetak dibuat ulang untuk warna itu.', 'The mockup uses the actual print, at its real size in cm on the chosen garment and size (T-shirt, women’s crop top, tank top, long-sleeve T-shirt, crewneck). Drag the print on the picture (near the middle it snaps to the centre). Another garment colour = the print is made again for that colour.')
+          ? L('Mockup memakai hasil cetak yang sebenarnya, dalam ukuran cm aslinya di pakaian dan ukuran yang dipilih (kaos, crop top wanita, lekbong, kaos lengan panjang, crewneck, hoodie, jaket zipper). Geser cetakan di gambar (dekat garis tengah otomatis menempel ke tengah). Ganti warna pakaian = hasil cetak dibuat ulang untuk warna itu.', 'The mockup uses the actual print, at its real size in cm on the chosen garment and size (T-shirt, women’s crop top, tank top, long-sleeve T-shirt, crewneck, hoodie, zip-up hoodie). Drag the print on the picture (near the middle it snaps to the centre). Another garment colour = the print is made again for that colour.')
           : L('Foto kaos polos milik Anda (tampak depan, rata). Geser cetakan; ubah ukurannya dengan titik di sudut, cubit dua jari, atau roda mouse. Lipatan dan bayangan kain di foto ikut ke cetakan.', 'Your own photo of a blank shirt (front, flat). Drag the print; size it with the corner dot, two fingers, or the mouse wheel. The folds and shading of the cloth in the photo carry over to the print.')} />
         <span className="grow" />
         <span className="mocksave">
@@ -722,6 +726,8 @@ export default function MockupStudio({ print, res, shirt, lpi, busy, mock, setMo
             )}
             {wide && <b className="warnc"> · {L('lebih lebar dari pakaian', 'wider than the garment')}</b>}
             {long && <b className="warnc"> · {gar.band ? L('masuk ke rib bawah', 'onto the waistband') : L('melewati bawah pakaian', 'past the hem')}</b>}
+            {onPocket && <b className="warnc"> · {L('kena kantong', 'onto the pocket')}</b>}
+            {onZip && <b className="warnc"> · {L('kena zipper', 'across the zip')}</b>}
           </span>
         )}
         {busy ? <span className="mockbusy">{L('Hasil cetak dibuat…', 'Making the print…')}</span>

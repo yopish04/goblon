@@ -8,6 +8,9 @@
 #   lekbong   a sleeveless tank top with deep armholes ("lengan bolong"), size L
 #   lengan    a long-sleeved tee, the arms laid down along the body, size L
 #   crewneck  a crewneck sweatshirt (thick fleece, rib collar, cuffs and waistband), size L
+#   hoodie    a pullover hoodie (fleece, a hood with drawcords through eyelets, a
+#             kangaroo pocket, rib cuffs and waistband), size L
+#   zipper    the same hoodie opening down the front with a zip, a pocket either side, size L
 #
 # Run with Blender as a Python module (pip install bpy OpenEXR pillow scipy):
 #   python pakaian3d.py plan   --garment croptop --dir WORK            (the pattern, a quick relief)
@@ -85,6 +88,29 @@ SPECS = {
         sleeve=dict(kind='long', cap=(41.5, 19.0), th=83.5, len=60.0, cuff_w=10.6, rib=7.0, pinch=1.3, F=(25.0, 17.5)),
         hem=dict(kind='band', h=7.0, inset=2.2, sag=0.2),
         gap=0.5, fleece=True),
+    # hooded: the hood lies flat above the neck, its face opening up (from the front one
+    # sees the inside of its back through it; from the back, its centre seam), sewn to the
+    # body along `seam` (cm below the shoulders at the middle: front, back). hood: its top
+    # (cm above the shoulders), half width, where it meets the shoulder seam (cm out from
+    # the neck), the face opening (half width, its top, its bottom `v` above the front
+    # seam), the hemmed band round it; drawstrings out of two eyelets. A kangaroo pocket,
+    # or a zip down the middle with a pocket each side.
+    'hoodie': dict(
+        size='L', W=58.0, LB=70.0, NH=9.6, FD=9.0, BD=2.6, RIB=0.0, collar='hood',
+        SH=(58.0 / 2 - 2.4, 5.0), AP=(58.0 / 2, 27.0),
+        sleeve=dict(kind='long', cap=(41.5, 19.5), th=83.5, len=61.0, cuff_w=10.6, rib=7.0, pinch=1.3, F=(25.0, 18.0)),
+        hem=dict(kind='band', h=7.0, inset=2.2, sag=0.2),
+        hood=dict(top=27.0, half=17.5, base=3.6, tip=0.2, open_half=7.6, open_top=23.4, v=0.8, vc=(2.2, -3.5), band=3.0, eye=6.0),
+        pocket=dict(kind='kangaroo', top=27.0, half_top=11.0, half=18.5, slant=10.0),
+        cords=True, gap=0.5, fleece=True),
+    'zipper': dict(
+        size='L', W=58.0, LB=70.0, NH=9.6, FD=9.0, BD=2.6, RIB=0.0, collar='hood',
+        SH=(58.0 / 2 - 2.4, 5.0), AP=(58.0 / 2, 27.0),
+        sleeve=dict(kind='long', cap=(41.5, 19.5), th=83.5, len=61.0, cuff_w=10.6, rib=7.0, pinch=1.3, F=(25.0, 18.0)),
+        hem=dict(kind='band', h=7.0, inset=2.2, sag=0.2),
+        hood=dict(top=27.0, half=17.5, base=3.6, tip=0.2, open_half=7.6, open_top=23.4, v=0.3, vc=(3.4, -1.4), band=3.0, eye=6.0),
+        pocket=dict(kind='split', top=27.0, half_top=11.0, half=18.5, slant=10.0, inner=2.3),
+        zipper=dict(half=1.3), cords=True, gap=0.5, fleece=True),
 }
 if A.garment not in SPECS:
     sys.exit(f'unknown garment {A.garment}: {", ".join(SPECS)}')
@@ -195,7 +221,63 @@ if SLEEVE and SLEEVE['kind'] == 'long':
     FOLD = _inner[_j:][::-1]  # F -> J: lying on the body
     # a thick cuff is narrower than the sleeve: the sleeve is gathered into it
     PIN = SLEEVE.get('pinch', 0.0)
-FRAME_Y_TOP = -6.0
+HOOD = G.get('hood')
+POCKET = G.get('pocket')
+ZIP = G.get('zipper')
+if HOOD:
+    _shc = quad([NH, 0], [(NH + SH[0]) / 2, SH[1] * 0.42], SH, 801)  # the shoulder seam
+    _k = int(np.searchsorted(_shc[:, 0], NH + HOOD['base']))
+    HB = _shc[_k]  # where the hood's outline meets the shoulder seam
+    SHOULDER_REST = _shc[_k:]  # from there out to the shoulder point
+    HT = HOOD['top']
+    TIP = np.array([HOOD['tip'], -HT])  # the top, just right of the middle
+    _hw = np.array([HOOD['half'], -HT * 0.39])  # its widest
+    HOOD_OUT = np.concatenate([  # its outline, right half: the top -> the widest -> HB
+        cubic(TIP, TIP + [HOOD['half'] * 0.55, 0], _hw + [0, -HT * 0.33], _hw, 160)[:-1],
+        cubic(_hw, _hw + [0, HT * 0.2], HB + [1.6, -3.6], HB, 120)])
+    VB = np.array([0.0, FD - HOOD['v']])  # the bottom of the face opening
+    _ot = np.array([HOOD['tip'], -HOOD['open_top']])
+    _ow = np.array([HOOD['open_half'], -HT * 0.31])
+    FACE = np.concatenate([  # the face opening's edge, right half: its top -> the widest -> VB
+        cubic(_ot, _ot + [5.0, 0.3], _ow + [0, -7.0], _ow, 160)[:-1],
+        cubic(_ow, _ow + [0, 6.5], VB + np.array(HOOD['vc']), VB, 160)])
+    SLIT = np.array([_ot, TIP])  # up from the opening's top: the band's two ends meet there
+    _fi = len(FACE) // 2 + int(np.argmin(np.abs(FACE[len(FACE) // 2:, 1] - (FD - HOOD['eye']))))
+    _t = FACE[_fi + 1] - FACE[_fi - 1]
+    _n = np.array([-_t[1], _t[0]]) / np.linalg.norm(_t)
+    EYE = FACE[_fi] + (_n if _n[0] > 0 else -_n) * HOOD['band'] * 0.5  # the right eyelet
+
+    def hood_seam(front, n=161):
+        """where the hood is sewn to the body: from HB on the left through the middle (y = FD
+        or BD) to HB on the right"""
+        c = np.array([0.0, FD if front else BD])
+        r = cubic(HB, HB + [-1.5, 4.5 if front else 1.4], c + [6.0, 0], c, n)  # HB -> the middle
+        return np.concatenate([r * [-1, 1], r[::-1][1:]])
+
+    def seam_y(front, x):
+        """the hood's seam, or the shoulder seam beyond HB: below it the body"""
+        s = hood_seam(front, 401)
+        s = s[s[:, 0] >= 0]
+        ax = np.abs(np.asarray(x, float))
+        return np.where(ax <= HB[0], np.interp(ax, s[:, 0], s[:, 1]), np.interp(ax, _shc[:, 0], _shc[:, 1]))
+if POCKET:
+    _pb = LB - HEM['h']  # sewn into the waistband's seam
+    _pt = LB - POCKET['top']
+    _a, _b = POCKET['half_top'], POCKET['half']
+    _ps = _pt + POCKET['slant']
+    _pi = POCKET.get('inner', 0.0)
+    if POCKET['kind'] == 'kangaroo':  # one pocket: [(polyline, open)] round it
+        POCKETS = [[(np.array([[-_a, _pt], [_a, _pt]]), False), (np.array([[_a, _pt], [_b, _ps]]), True),
+                    (np.array([[_b, _ps], [_b, _pb]]), False), (np.array([[_b, _pb], [-_b, _pb]]), False),
+                    (np.array([[-_b, _pb], [-_b, _ps]]), False), (np.array([[-_b, _ps], [-_a, _pt]]), True)]]
+    else:  # one each side of the zip
+        POCKETS = []
+        for sx in (1, -1):
+            P = [(np.array([[_pi, _pt], [_a, _pt]]), False), (np.array([[_a, _pt], [_b, _ps]]), True),
+                 (np.array([[_b, _ps], [_b, _pb]]), False), (np.array([[_b, _pb], [_pi, _pb]]), False),
+                 (np.array([[_pi, _pb], [_pi, _pt]]), False)]
+            POCKETS.append([(p * [sx, 1], o) for p, o in P])
+FRAME_Y_TOP = -(HOOD['top'] + 4.0) if HOOD else -6.0
 FRAME_Y_BOT = LB + 6.0
 FRAME = max(2 * (XMAX + 4.5), FRAME_Y_BOT - FRAME_Y_TOP)
 FRAME_X0 = -FRAME / 2
@@ -292,6 +374,15 @@ def garment_folds(front):
             return (sx_ * p[0], p[1])
         for sx_, a, b, c, h, w, lean in LONG_SLEEVE_FOLDS[front]:
             out.append((at(sx_, *a), at(sx_, *b), at(sx_, *c), h, w, lean * sx_))
+    if HOOD:  # on the hood: its sides beside the band (front), its back (back)
+        if front:
+            out += [((11.5, -19.0), (14.6, -10.0), (12.8, -1.0), 0.32, 1.3, 0.2),
+                    ((-11.0, -20.0), (-14.3, -11.5), (-12.6, -2.5), 0.30, 1.2, -0.2),
+                    ((9.0, -1.5), (11.0, 1.0), (13.5, 2.5), 0.18, 0.8, 0.0)]
+        else:
+            out += [((-6.0, -22.0), (-8.5, -12.0), (-6.5, -2.0), 0.30, 1.6, 0.25),
+                    ((7.5, -19.0), (10.5, -10.0), (9.0, -1.0), 0.28, 1.4, -0.2),
+                    ((-3.0, -6.0), (0.0, -4.5), (3.5, -6.5), 0.16, 1.0, 0.0)]
     if FLEECE:  # thick cloth: broader, softer folds
         out = [(a, b, c, h * 1.2, w * 1.5, lean) for a, b, c, h, w, lean in out]
     return out
@@ -359,6 +450,40 @@ def lift_field(u, v):
     return z
 
 
+def face_edge(step=0.05):
+    """the face opening's edge, both halves, and the slit up from its top"""
+    r = np.concatenate([resample(FACE, step), resample(SLIT, step)])
+    return np.concatenate([r, r * [-1, 1]])
+
+
+def hood_field(u, v, front, rim):
+    """the top layer's own height on a hooded garment (cm): the hood a little puffier than
+    the body (it is two layers), the hemmed band round the face opening (a drawstring runs
+    inside it), the zip"""
+    from scipy.spatial import cKDTree
+    z = np.zeros(len(u))
+    if not HOOD:
+        return z
+    pts = np.stack([u, v], 1)
+    above = seam_y(front, u) - v  # > 0 on the hood
+    # the hood is a bag: flattened, it still stands up most round its face opening
+    out_ = np.concatenate([HOOD_OUT, HOOD_OUT * [-1, 1]])
+    d_out = cKDTree(out_).query(pts)[0]
+    fade = smooth(0.3, 2.2, cKDTree(rim).query(pts)[0])
+    puff = 0.25 + (0.75 if front else 0.35) * smooth(1.0, 7.0, d_out)
+    z += puff * smooth(-0.6, 1.6, above) * np.maximum(fade, smooth(0.2, 3.0, d_out) * (1 if front else 0))
+    if front:
+        d = cKDTree(face_edge()).query(pts)[0]
+        bw = HOOD['band']
+        band = (0.10 + 0.30 * np.sin(np.pi * np.clip(d / bw, 0, 1)) ** 0.6) * (d < bw)
+        z += band * smooth(-0.5, 0.3, above)
+        if ZIP:
+            zz = (np.abs(u) < ZIP['half'] + 0.3) & (v > VB[1])
+            au = np.abs(u[zz])
+            z[zz] += 0.08 * (1 - smooth(ZIP['half'], ZIP['half'] + 0.3, au)) + 0.10 * (1 - smooth(0.3, 0.45, au))
+    return z
+
+
 # ---------------------------------------------------------------- the pattern
 def right_half(h):
     """the outline from the end of the neck opening at the shoulder round to the middle
@@ -395,12 +520,11 @@ def right_half(h):
             outer = resample([CAPP, TE], h * 0.6)
             inner = resample(INNER, h * 0.6)
             te, he = TE, HE
-        top = np.concatenate([
-            start,
-            resample(quad([NH, 0], [(NH + SH[0]) / 2, SH[1] * 0.42], SH), h * 0.6)[:-1],
-            resample(CAP, h * 0.6)[:-1],
-            outer,
-        ])
+        if HOOD:  # round the hood from its top, then the rest of the shoulder
+            head = np.concatenate([resample(HOOD_OUT, h * 0.6)[:-1], resample(SHOULDER_REST, h * 0.6)[:-1]])
+        else:
+            head = np.concatenate([start, resample(quad([NH, 0], [(NH + SH[0]) / 2, SH[1] * 0.42], SH), h * 0.6)[:-1]])
+        top = np.concatenate([head, resample(CAP, h * 0.6)[:-1], outer])
         cuff = resample([te, he], h * 0.6)[1:-1]
         sd = side_seam(400)
         sd = np.concatenate([[J], sd[sd[:, 1] > J[1] + 0.05]])
@@ -413,13 +537,39 @@ def right_half(h):
     return [(top, True), (arm, False), (side, True)]
 
 
+def opening_of(front, h):
+    """the panel's open edge at the top, from left to right: the neck opening; with a hood,
+    the face opening (front: from the top down round it and back up) or nothing but the
+    hood's top (back)"""
+    if not HOOD:
+        return resample(neck(front, RIB), h * 0.5)
+    if not front:
+        return np.array([TIP * [-1, 1], TIP])
+    right = np.concatenate([resample(FACE[::-1], h * 0.5)[:-1], resample(SLIT, h * 0.5)])  # VB -> the opening's top -> TIP
+    left = mirror(right)  # the top -> VB
+    return np.concatenate([left[:-1], right])
+
+
+def seam_of(front):
+    """the line where the collar (or the hood) is sewn to the body"""
+    return hood_seam(front) if HOOD else neck(front, 0.0)
+
+
+def zip_chains():
+    """the zip's two edges: kept as edges of the front panel (a clean edge to the print)"""
+    if not ZIP:
+        return []
+    y = np.arange(VB[1] + 1.0, LB - 0.4, 0.5)
+    return [np.stack([np.full(len(y), sx * ZIP['half']), y], 1) for sx in (-1, 1)]
+
+
 def build_pattern(h):
     rh = right_half(h)
     hem = resample(quad([HEM_X, LB], [0, LB + 2 * HEM['sag']], [-HEM_X, LB]), h * 0.6)[1:-1]
 
     def panel(front):
-        opening = resample(neck(front, RIB), h * 0.5)
-        seam = resample(neck(front, 0.0), h * 0.5)
+        opening = opening_of(front, h)
+        seam = resample(seam_of(front), h * 0.5)
         pieces = [(opening, False)]
         for k, (p, j) in enumerate(rh):
             pieces.append((p[1:] if k == 0 else p, j))
@@ -474,6 +624,11 @@ def build_pattern(h):
             for sx in (1, -1):
                 chains.append(f * [sx, 1])
                 extra = np.concatenate([extra, rows * [sx, 1]])
+        if front:  # the zip's edges, with a row of points each side
+            for c in zip_chains():
+                c = resample(c, h * 0.5)
+                chains.append(c)
+                extra = np.concatenate([extra, c[1:-1] + [0.3, 0], c[1:-1] - [0.3, 0]])
         sa = np.concatenate([bnd, seam[:-1]] + [c[:-1] for c in chains])
         sb = np.concatenate([np.roll(bnd, -1, 0), seam[1:]] + [c[1:] for c in chains])
         if len(extra):
@@ -515,6 +670,8 @@ def build_pattern(h):
 
 def rib_test(front, p):
     """inside the collar rib or binding (between the opening and the seam)?"""
+    if HOOD:
+        return np.zeros(np.shape(p)[:-1], bool)
     d = FD if front else BD
     x, y = p[..., 0], p[..., 1]
     a = np.arccos(np.clip(-x / NH, -1, 1))
@@ -545,6 +702,17 @@ def band_test(p):
             a = (q - TE) @ D_  # 0 at the cuff's edge, < 0 up the sleeve
             b = (q - TE) @ N_  # across it
             out |= (a > -SLEEVE['rib']) & (a < 1.0) & (b > -PIN - 1.0) & (b < SLEEVE['cuff_w'] + PIN + 1.0)
+    return out
+
+
+def hood_test(front, p):
+    """on the hood (above its seam), or on the zip?"""
+    p = np.asarray(p, float).reshape(-1, 2)
+    out = np.zeros(len(p), bool)
+    if HOOD:
+        out |= p[:, 1] < seam_y(front, p[:, 0])
+    if ZIP and front:
+        out |= (np.abs(p[:, 0]) < ZIP['half']) & (p[:, 1] > VB[1])
     return out
 
 
@@ -607,6 +775,8 @@ def detail_map(front, outside):
         g = (yy < yb) & (yy > yb - 4.5)
         ph = 1.4 * np.sin(xx * 0.37) + 0.8 * np.sin(xx * 0.11 + 1.0)  # not quite even
         v += np.where(g, 0.38 * np.cos(2 * math.pi * xx / 1.3 + ph) * np.exp(-(yb - yy) / 1.2), 0)
+        if ZIP and front:  # the zip runs down through it
+            v *= smooth(ZIP['half'] + 0.1, ZIP['half'] + 0.4, np.abs(xx))
         hgt[z] += v
     else:
         # body hem
@@ -688,6 +858,9 @@ def detail_map(front, outside):
                 v += 0.2 * stitches(al, dd, bw - 0.3)
             v[dd > bw + 0.5] = 0
             hgt[near] += v
+    if HOOD:
+        hgt += hood_detail(x, y, front, outside)
+        return hgt
     # the collar: rib knit (or a binding) between the opening and the seam
     aa = np.linspace(0, math.pi, 900)
     ss = np.linspace(-1.5, RIB + 2.0, 120)
@@ -721,6 +894,165 @@ def detail_map(front, outside):
     return hgt
 
 
+def seam_detail(x, y, curve, zone, below, twin=True):
+    """a seam along a curve: its groove, the cloth puffed a little beside it and a row (or
+    two) of stitches on the side `below` (+1: larger y)"""
+    from scipy.spatial import cKDTree
+    tree = cKDTree(curve)
+    arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(curve, axis=0), axis=1))])
+    dd, ii = tree.query(np.stack([x[zone], y[zone]], 1))
+    tang = np.gradient(curve, axis=0)[ii]
+    rel = np.stack([x[zone], y[zone]], 1) - curve[ii]
+    side = np.sign(rel[:, 0] * tang[:, 1] - rel[:, 1] * tang[:, 0]) * np.sign(tang[:, 0] + 1e-9) * below
+    al = arc[ii]
+    v = -0.35 * gauss(dd, 0.06) + 0.12 * np.clip(1 - dd / 0.8, 0, 1) * (side > 0)
+    sd = dd * (side > 0)
+    v += 0.2 * stitches(al, sd, 0.3) * (side > 0)
+    if twin:
+        v += 0.2 * stitches(al + 0.17, sd, 0.7) * (side > 0)
+    return v
+
+
+def hood_detail(x, y, front, outside):
+    """the hood's details (mm): the band round the face opening with its stitching and the
+    eyelets, the seam to the body, the centre seam; the zip; the pockets"""
+    from scipy.spatial import cKDTree
+    hgt = np.zeros_like(x)
+    bw = HOOD['band']
+    near_hood = (np.abs(x) < HOOD['half'] + 2) & (y < max(FD, BD) + 3)
+    if front and outside:
+        # the band: folded at the edge, stitched near its inner side
+        edge = face_edge(0.03)
+        arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(edge, axis=0), axis=1))])
+        zone = near_hood & (np.abs(x) < HOOD['open_half'] + bw + 1.5)
+        dd, ii = cKDTree(edge).query(np.stack([x[zone], y[zone]], 1))
+        al = arc[ii]
+        above = seam_y(True, x[zone]) - y[zone]
+        inb = (dd < bw) & (above > -0.2)
+        v = np.where(inb & (dd < 0.4), -0.28 * (1 - dd / 0.4) ** 2, 0)
+        v -= 0.18 * gauss(dd - bw, 0.07) * (above > 0)
+        v += 0.22 * stitches(al, dd, bw - 0.45) * (above > 0.3)
+        hgt[zone] += v
+        # the seam to the body where the band does not cover it
+        seam = resample(hood_seam(True), 0.03)
+        zone = near_hood & (y > -2) & (y < FD + 3)
+        db = cKDTree(edge).query(np.stack([x[zone], y[zone]], 1))[0]
+        hgt[zone] += seam_detail(x, y, seam, zone, 1) * smooth(bw - 0.1, bw + 0.4, db)
+        # eyelets: a metal ring round a hole
+        for sx in (1, -1):
+            r = np.hypot(x - sx * EYE[0], y - EYE[1])
+            ring = (r < 0.62)
+            hgt[ring] += np.where(r[ring] < 0.3, -1.4, 0.45 * np.sqrt(np.clip(np.sin(np.pi * (r[ring] - 0.3) / 0.32), 0, 1)))
+    elif not front and outside:
+        # the hood's centre seam, top-stitched both sides, down to its seam to the body
+        cs = (np.abs(x) < 1.2) & (y > -HOOD['top'] - 1) & (y < BD + 0.3)
+        xx, yy = x[cs], y[cs]
+        v = -0.35 * gauss(xx, 0.06) + 0.1 * np.clip(1 - np.abs(xx) / 0.9, 0, 1)
+        v += 0.2 * stitches(yy, np.abs(xx), 0.35) + 0.2 * stitches(yy + 0.17, np.abs(xx), 0.7) * (xx > 0)
+        hgt[cs] += v
+        seam = resample(hood_seam(False), 0.03)
+        zone = near_hood & (y > -2) & (y < BD + 3)
+        hgt[zone] += seam_detail(x, y, seam, zone, 1)
+    elif not front:
+        # inside the hood's back (seen through the face opening): the centre seam's
+        # overlocked allowance lying to one side, the tape over the seam to the body
+        cs = (x > -0.3) & (x < 1.2) & (y > -HOOD['top'] - 1) & (y < BD + 0.5)
+        xx, yy = x[cs], y[cs]
+        al = (xx > 0.05) & (xx < 0.95)
+        v = -0.3 * gauss(xx, 0.05) + np.where(al, 0.32 + 0.06 * np.cos(2 * math.pi * yy / 0.12), 0)
+        hgt[cs] += v
+        seam = resample(hood_seam(False), 0.03)
+        zone = near_hood & (y > -1) & (y < BD + 3)
+        dd = cKDTree(seam).query(np.stack([x[zone], y[zone]], 1))[0]
+        tape = dd < 0.9
+        hgt[zone] += np.where(tape, 0.3 + 0.05 * np.cos(2 * math.pi * x[zone] / 0.07), 0) - 0.3 * gauss(dd - 0.9, 0.05)
+    if ZIP and front and outside:
+        zz = (np.abs(x) < ZIP['half'] + 0.8) & (y > VB[1] - 0.5) & (y < LB + 0.5)
+        ax, yy = np.abs(x[zz]), y[zz]
+        teeth = ax < 0.4
+        v = np.where(teeth, 0.25 * np.clip(np.cos(2 * math.pi * yy / 0.3), 0, 1) ** 0.5 + 0.1, 0)
+        tape = (ax >= 0.4) & (ax < ZIP['half'])
+        v += np.where(tape, 0.04 * np.cos(2 * math.pi * yy / 0.08), 0)
+        v += 0.2 * stitches(yy, ax, ZIP['half'] - 0.3)
+        v -= 0.25 * gauss(ax - ZIP['half'], 0.05)  # where the cloth folds over the tape
+        hgt[zz] += v
+    if POCKET and front and outside:
+        for pk in POCKETS:
+            hgt += pocket_detail(x, y, pk)
+    return hgt
+
+
+def pocket_polygon(pk, step=0.05):
+    return np.concatenate([resample(p, step)[:-1] for p, _ in pk])
+
+
+def in_polygon(pts, poly):
+    """even-odd test of points against a closed polygon"""
+    out = np.zeros(len(pts), bool)
+    x0, y0 = poly[:, 0], poly[:, 1]
+    x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
+    for i in range(0, len(pts), 20000):
+        x, y = pts[i:i + 20000, 0][:, None], pts[i:i + 20000, 1][:, None]
+        c = ((y0 > y) != (y1 > y)) & (x < (x1 - x0) * (y - y0) / (y1 - y0 + 1e-12) + x0)
+        out[i:i + 20000] = c.sum(1) % 2 == 1
+    return out
+
+
+def pocket_detail(x, y, pk):
+    """a pocket's details (mm), inside its outline: stitched edges (two rows of stitches),
+    the hemmed openings with a bar tack at each end"""
+    from scipy.spatial import cKDTree
+    poly = pocket_polygon(pk, 0.2)
+    x0, y0 = poly.min(0) - 0.5
+    x1, y1 = poly.max(0) + 0.5
+    zone = (x > x0) & (x < x1) & (y > y0) & (y < y1)
+    pts = np.stack([x[zone], y[zone]], 1)
+    ins = in_polygon(pts, poly)
+    v = np.zeros(len(pts))
+    for p, op in pk:
+        e = resample(p, 0.03)
+        arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(e, axis=0), axis=1))])
+        dd, ii = cKDTree(e).query(pts)
+        al = arc[ii]
+        if op:  # a hemmed opening
+            v += np.where(ins & (dd < 3.2), band_detail(al, dd, True, 2.5, True), 0)
+            t = (e[-1] - e[0]) / np.linalg.norm(e[-1] - e[0])
+            for end in (e[0], e[-1]):  # bar tacks across the hem
+                q = pts - end
+                a_, b_ = q @ t, np.abs(q @ np.array([-t[1], t[0]]))
+                bt = ins & (np.abs(a_) < 0.2) & (b_ < 1.1)
+                v += np.where(bt, 0.3 + 0.08 * np.cos(2 * math.pi * b_ / 0.05), 0)
+        else:
+            v += np.where(ins, 0.2 * stitches(al, dd, 0.35) + 0.2 * stitches(al + 0.17, dd, 0.8) - 0.15 * gauss(dd, 0.06), 0)
+    out = np.zeros_like(x)
+    out[zone] = v
+    return out
+
+
+def pocket_lift(pts, pk):
+    """how far a pocket stands off the body (cm): low at its stitched edges, a full layer
+    at its open ones and in the middle"""
+    from scipy.spatial import cKDTree
+    ins = in_polygon(pts, pocket_polygon(pk, 0.2))
+    st = np.concatenate([resample(p, 0.05) for p, op in pk if not op])
+    d = cKDTree(st).query(pts)[0]
+    return np.where(ins, 0.05 + 0.3 * smooth(0, 0.9, d), 0)
+
+
+def cords():
+    """the drawstrings, out of the eyelets and down over the chest: [(x, y, radius)] cm"""
+    out = []
+    for sx, c1, c2, c3 in ((1, (0.6, 9.5), (-0.8, 18.5), (-1.6, 27.5)), (-1, (-0.4, 9.0), (1.0, 19.0), (1.9, 28.5))):
+        e = EYE * [sx, 1]
+        c = resample(cubic(e, e + c1, e + c2, e + c3, 400), 0.25)
+        arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))])
+        r = np.full(len(c), 0.42)
+        r[arc > arc[-1] - 3.0] = 0.5  # the aglet
+        r[arc < 0.4] = 0.34  # going into the eyelet
+        out.append(np.concatenate([c, r[:, None]], 1))
+    return out
+
+
 # ---------------------------------------------------------------- stage: plan
 def plan():
     """the pattern as a picture, and the top layer's relief lit from the upper left (no
@@ -733,7 +1065,7 @@ def plan():
     X = lambda p: ((np.asarray(p)[..., 0] - FRAME_X0) * pk, (np.asarray(p)[..., 1] - FRAME_Y0) * pk)
     rh = right_half(0.4)
     hem = resample(quad([HEM_X, LB], [0, LB + 2 * HEM['sag']], [-HEM_X, LB]), 0.4)
-    pieces = [(resample(neck(TOP_FRONT, RIB), 0.4), False)] + rh + [(hem, False)] + [(mirror(p), j) for p, j in reversed(rh)]
+    pieces = [(opening_of(TOP_FRONT, 0.4), False)] + rh + [(hem, False)] + [(mirror(p), j) for p, j in reversed(rh)]
     im = Image.new('RGB', (n, n), (250, 250, 248))
     dr = ImageDraw.Draw(im)
     poly = np.concatenate([p for p, _ in pieces])
@@ -742,8 +1074,20 @@ def plan():
     for p, j in pieces:
         xs, ys = X(p)
         dr.line(list(zip(xs, ys)), fill=(200, 40, 40) if j else (40, 90, 200), width=3)
-    sx, sy = X(neck(TOP_FRONT, 0.0))
+    sx, sy = X(seam_of(TOP_FRONT))
     dr.line(list(zip(sx, sy)), fill=(120, 120, 120), width=1)
+    if TOP_FRONT:
+        for c in zip_chains():
+            xs, ys = X(c)
+            dr.line(list(zip(xs, ys)), fill=(120, 120, 120), width=1)
+        for pkt in (POCKETS if POCKET else []):
+            for q, op in pkt:
+                xs, ys = X(q)
+                dr.line(list(zip(xs, ys)), fill=(40, 90, 200) if op else (90, 90, 90), width=2)
+        if HOOD and G.get('cords'):
+            for c in cords():
+                xs, ys = X(c[:, :2])
+                dr.line(list(zip(xs, ys)), fill=(160, 60, 160), width=3)
     for p0, c, p1, *_ in garment_folds(TOP_FRONT):
         q = quad(p0, c, p1, 40)
         xs, ys = X(q)
@@ -766,6 +1110,10 @@ def plan():
     dj = cKDTree(joined_pts).query(pts)[0]
     z = np.zeros((n, n))
     z[inside] = ZJ + (ZT - ZJ) * round_edge(dj) + fold_field(pts[:, 0], pts[:, 1], TOP_FRONT, poly) * A.folds + lift_field(pts[:, 0], pts[:, 1])
+    z[inside] += hood_field(pts[:, 0], pts[:, 1], TOP_FRONT, poly)
+    if POCKET and TOP_FRONT:  # the pockets lie on the body (render: separate pieces)
+        for pkt in POCKETS:
+            z[inside] += pocket_lift(pts, pkt)
     det = detail_map(TOP_FRONT, True)
     dz = ndimage.zoom(det, pk / PXCM, order=1)[:n, :n] / 10.0
     z = z + np.where(inside, dz[:n, :n] * 0.5, 0)
@@ -806,11 +1154,11 @@ def shape():
     for f in tf:
         faces.append([tmap[i] for i in f])
         c = tv[f].mean(0)
-        part.append(1 if rib_test(TOP_FRONT, c) or binding_test(c[None])[0] or band_test(c)[0] else 0)
+        part.append(1 if rib_test(TOP_FRONT, c) or binding_test(c[None])[0] or band_test(c)[0] or hood_test(TOP_FRONT, c)[0] else 0)
     for f in bf:
         faces.append([bmap[i] for i in f])
         c = bv[f].mean(0)
-        part.append(3 if rib_test(not TOP_FRONT, c) or binding_test(c[None])[0] or band_test(c)[0] else 2)
+        part.append(3 if rib_test(not TOP_FRONT, c) or binding_test(c[None])[0] or band_test(c)[0] or hood_test(not TOP_FRONT, c)[0] else 2)
     faces, part = np.array(faces), np.array(part)
     q = np.stack([pos[:, 0], -pos[:, 1]], 1)[faces]
     area = (q[:, 1, 0] - q[:, 0, 0]) * (q[:, 2, 1] - q[:, 0, 1]) - (q[:, 2, 0] - q[:, 0, 0]) * (q[:, 1, 1] - q[:, 0, 1])
@@ -819,6 +1167,107 @@ def shape():
     co = np.stack([pos[:, 0] / 100, -pos[:, 1] / 100, np.array(zs) / 100], 1)
     np.savez(os.path.join(A.dir, f'sim_{A.garment}_{A.side}.npz'), co=co, faces=faces, part=part, uv=pos)
     log('vertices', len(pos), 'faces', len(faces), 'joined', len(index))
+
+
+def extras(tuv, tz, mats):
+    """the pieces lying on the front: the pockets (cloth, sewn on), the drawstrings, the
+    zip's slider; on the top layer's surface (pattern points tuv, heights tz cm)"""
+    import bpy
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+    from scipy.spatial import cKDTree
+    tree = cKDTree(tuv)
+
+    def surf(q):
+        d, i = tree.query(q, k=6)
+        w = 1 / (d + 1e-3)
+        return (tz[i] * w).sum(1) / w.sum(1)
+
+    def plain(name, rough, spec):
+        m = bpy.data.materials.new(name)
+        m.use_nodes = True
+        nt = m.node_tree
+        b_ = nt.nodes.get('Principled BSDF')
+        b_.inputs['Roughness'].default_value = rough
+        b_.inputs['Specular IOR Level'].default_value = spec
+        b_.inputs['Sheen Weight'].default_value = 0.4
+        noise = nt.nodes.new('ShaderNodeTexNoise')
+        noise.inputs['Scale'].default_value = 700.0
+        bump = nt.nodes.new('ShaderNodeBump')
+        bump.inputs['Distance'].default_value = 0.0006
+        nt.links.new(noise.outputs['Fac'], bump.inputs['Height'])
+        nt.links.new(bump.outputs['Normal'], b_.inputs['Normal'])
+        mats.append(m)
+        return m
+    if POCKET:
+        for k, pk in enumerate(POCKETS):
+            poly = pocket_polygon(pk, 0.35)
+            lo, hi = poly.min(0), poly.max(0)
+            gx, gy = np.meshgrid(np.arange(lo[0], hi[0], 0.6), np.arange(lo[1], hi[1], 0.52))
+            gx = gx + (np.arange(gx.shape[0])[:, None] % 2) * 0.3
+            lat = np.stack([gx.ravel(), gy.ravel()], 1)
+            lat = lat[in_polygon(lat, poly)]
+            lat = lat[cKDTree(poly).query(lat)[0] > 0.25]
+            verts = np.concatenate([poly, lat])
+            nb = len(poly)
+            r = delaunay_2d_cdt([Vector(v) for v in verts], [(i, (i + 1) % nb) for i in range(nb)], [list(range(nb))], 1, 1e-6, True)
+            uv = np.array([[v.x, v.y] for v in r[0]])
+            z = surf(uv) + pocket_lift(uv, pk) - 0.02
+            fc = np.array(r[2])
+            q = np.stack([uv[:, 0], -uv[:, 1]], 1)[fc]
+            area = (q[:, 1, 0] - q[:, 0, 0]) * (q[:, 2, 1] - q[:, 0, 1]) - (q[:, 2, 0] - q[:, 0, 0]) * (q[:, 1, 1] - q[:, 0, 1])
+            fc[area < 0] = fc[area < 0][:, ::-1]  # facing up
+            me = bpy.data.meshes.new(f'pocket{k}')
+            me.from_pydata(np.stack([uv[:, 0] / 100, -uv[:, 1] / 100, z / 100], 1).tolist(), [], fc.tolist())
+            me.update()
+            uvl = me.uv_layers.new(name='pattern')
+            li = np.array([l.vertex_index for l in me.loops])
+            uvl.data.foreach_set('uv', uv[li].astype(np.float32).ravel())
+            me.polygons.foreach_set('use_smooth', np.ones(len(me.polygons), bool))
+            ob = bpy.data.objects.new(f'pocket{k}', me)
+            bpy.context.scene.collection.objects.link(ob)
+            ob.data.materials.append(mats[1])
+            sd = ob.modifiers.new('sub', 'SUBSURF')
+            sd.levels = sd.render_levels = 1
+            so = ob.modifiers.new('solid', 'SOLIDIFY')
+            so.thickness = 0.0014
+            so.offset = -1
+            so.use_rim = True
+        log('pockets', len(POCKETS))
+    if G.get('cords'):
+        cm = plain('cord', 0.7, 0.35)
+        for k, c in enumerate(cords()):
+            z = surf(c[:, :2]) + c[:, 2] * 0.8
+            z[:2] -= 0.25  # out of the eyelet
+            cu = bpy.data.curves.new(f'cord{k}', 'CURVE')
+            cu.dimensions = '3D'
+            cu.bevel_depth = 0.01
+            cu.bevel_resolution = 4
+            cu.use_fill_caps = True
+            sp = cu.splines.new('POLY')
+            sp.points.add(len(c) - 1)
+            for i, (x, y, rr) in enumerate(c):
+                sp.points[i].co = (x / 100, -y / 100, z[i] / 100, 1)
+                sp.points[i].radius = rr
+            ob = bpy.data.objects.new(f'cord{k}', cu)
+            cu.materials.append(cm)
+            bpy.context.scene.collection.objects.link(ob)
+        log('cords')
+    if ZIP:
+        pm_ = plain('pull', 0.32, 0.6)
+        for name, (cx, cy), (sx, sy, sz), lift in (('slider', (0.0, VB[1] + 1.9), (1.5, 2.8, 0.5), 0.3),
+                                                  ('tab', (0.0, VB[1] + 5.0), (1.1, 4.2, 0.16), 0.48)):
+            zc = float(surf(np.array([[cx, cy]]))[0]) + lift
+            bpy.ops.mesh.primitive_cube_add(size=1, location=(cx / 100, -cy / 100, zc / 100))
+            ob = bpy.context.active_object
+            ob.name = name
+            ob.scale = (sx / 100, sy / 100, sz / 100)
+            bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+            bv = ob.modifiers.new('bevel', 'BEVEL')
+            bv.width = min(sx, sy, sz) * 0.3 / 100
+            bv.segments = 3
+            ob.data.materials.append(pm_)
+        log('zip slider')
 
 
 # ---------------------------------------------------------------- stage: render
@@ -898,6 +1347,7 @@ def render():
     rim = np.concatenate([np.nonzero(in_top & in_bot)[0], open_v[in_top[open_v]]])
     dz = fold_field(vuv[top, 0], vuv[top, 1], TOP_FRONT, vuv[rim]) * A.folds
     dz += lift_field(vuv[top, 0], vuv[top, 1])
+    dz += hood_field(vuv[top, 0], vuv[top, 1], TOP_FRONT, vuv[rim])
     vco[top, 2] += dz / 100
     me.vertices.foreach_set('co', vco.ravel())
     me.update()
@@ -989,6 +1439,8 @@ def render():
             Lk.new(sc.outputs[0], o2.inputs['Color'])
         mats.append(m)
         obj.data.materials.append(m)
+    if TOP_FRONT and (POCKET or ZIP or G.get('cords')):
+        extras(vuv[top], vco[top, 2] * 100, mats)
 
     bpy.ops.mesh.primitive_plane_add(size=4, location=(0, -(FRAME_Y0 + FRAME / 2) / 100, 0))
     table = bpy.context.active_object
