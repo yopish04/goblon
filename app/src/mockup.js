@@ -62,9 +62,10 @@ export const PLACES = {
  * The clothes of the mockup studio, by id: names (Indonesian, English; `short` for the
  * picker), sizes [name, chest width cm (laid flat),
  * body length cm], `ref` the size its 3D model was made in (tools/mockup/kaos3d.py and
- * pakaian3d.py), `neck` its front and back neck drop at that size (cm) and the places of
- * a print on each side (as in PLACES: y below the neck seam). Only the T-shirt can also be
- * drawn (`drawn`, the look 'gambar').
+ * pakaian3d.py), `neck` its front and back neck drop at that size (cm), `band` the rib
+ * waistband at the bottom where no print goes (cm) and the places of a print on each side
+ * (as in PLACES: y below the neck seam). Only the T-shirt can also be drawn (`drawn`, the
+ * look 'gambar').
  */
 export const GARMENTS = {
   kaos: { idn: 'Kaos', en: 'T-shirt', short: ['Kaos', 'T-shirt'], sizes: KAOS_SIZES, ref: 'L', drawn: true, places: PLACES },
@@ -114,6 +115,41 @@ export const GARMENTS = {
       belakang: [
         ['atas', 0, 4, 'Punggung atas', 'Upper back'],
         ['tengah', 0, 8, 'Punggung tengah', 'Full back'],
+      ],
+    },
+  },
+  lengan: {
+    idn: 'Kaos lengan panjang',
+    en: 'Long-sleeve T-shirt',
+    short: ['Longsleeve', 'Long sleeve'],
+    sizes: KAOS_SIZES,
+    ref: 'L',
+    neck: { fd: 9.5, bd: 2.2 },
+    places: PLACES,
+  },
+  crewneck: {
+    idn: 'Crewneck (sweater)',
+    en: 'Crewneck sweatshirt',
+    short: ['Crewneck', 'Crewneck'],
+    sizes: [
+      ['S', 52, 65],
+      ['M', 55, 67],
+      ['L', 58, 69],
+      ['XL', 61, 71],
+      ['XXL', 64, 73],
+    ],
+    ref: 'L',
+    neck: { fd: 8.4, bd: 2.4 },
+    band: 7,
+    places: {
+      depan: [
+        ['tengah', 0, 8, 'Dada tengah', 'Centre chest'],
+        ['kiri', 1, 6, 'Dada kiri', 'Left chest'],
+        ['kanan', -1, 6, 'Dada kanan', 'Right chest'],
+      ],
+      belakang: [
+        ['atas', 0, 5, 'Punggung atas', 'Upper back'],
+        ['tengah', 0, 10, 'Punggung tengah', 'Full back'],
       ],
     },
   },

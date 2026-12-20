@@ -6,6 +6,8 @@
 #
 #   croptop   a women's cropped tee (short: the navel shows when worn), size M
 #   lekbong   a sleeveless tank top with deep armholes ("lengan bolong"), size L
+#   lengan    a long-sleeved tee, the arms laid down along the body, size L
+#   crewneck  a crewneck sweatshirt (thick fleece, rib collar, cuffs and waistband), size L
 #
 # Run with Blender as a Python module (pip install bpy OpenEXR pillow scipy):
 #   python pakaian3d.py plan   --garment croptop --dir WORK            (the pattern, a quick relief)
@@ -67,6 +69,22 @@ SPECS = {
         sleeve=None,
         hem=dict(kind='hem', h=2.2, sag=0.65, out=0.5, twin=True),
         gap=0.24),
+    # long sleeves lie down along the body: the shoulder cap curves out to `cap`, then the
+    # sleeve runs down at th degrees to the cuff (`len` from the shoulder point); its
+    # inner edge comes up from the cuff and, above J where it crosses the side seam, lies
+    # on the body as a fold up to F
+    'lengan': dict(
+        size='L', W=52.0, LB=72.0, NH=9.2, FD=9.5, BD=2.2, RIB=2.1, collar='rib',
+        SH=(52.0 / 2 - 3, 4.6), AP=(52.0 / 2, 24.5),
+        sleeve=dict(kind='long', cap=(37.0, 17.5), th=83.5, len=61.0, cuff_w=9.6, rib=4.5, pinch=0.0, F=(22.4, 16.0)),
+        hem=dict(kind='hem', h=2.2, sag=0.5, out=0.5, twin=True),
+        gap=0.22),
+    'crewneck': dict(
+        size='L', W=58.0, LB=69.0, NH=9.4, FD=8.4, BD=2.4, RIB=2.6, collar='rib',
+        SH=(58.0 / 2 - 2.4, 5.0), AP=(58.0 / 2, 26.5),
+        sleeve=dict(kind='long', cap=(41.5, 19.0), th=83.5, len=60.0, cuff_w=10.6, rib=7.0, pinch=1.3, F=(25.0, 17.5)),
+        hem=dict(kind='band', h=7.0, inset=2.2, sag=0.2),
+        gap=0.5, fleece=True),
 }
 if A.garment not in SPECS:
     sys.exit(f'unknown garment {A.garment}: {", ".join(SPECS)}')
@@ -75,7 +93,9 @@ W, LB = G['W'], G['LB']
 NH, FD, BD, RIB = G['NH'], G['FD'], G['BD'], G['RIB']
 GAP = G['gap']
 HEM = G['hem']
-HEM_X = W / 2 + HEM.get('out', 0.5)
+BAND = HEM['kind'] == 'band'  # a rib waistband, narrower than the body
+HEM_X = W / 2 - HEM['inset'] if BAND else W / 2 + HEM.get('out', 0.5)
+FLEECE = G.get('fleece', False)
 SLEEVE = G['sleeve']
 TOP_FRONT = A.side == 'depan'
 AP_ = np.array(G['AP'], float)
@@ -125,6 +145,18 @@ def hem_y(x):
     return LB + HEM['sag'] * (1 - (np.asarray(x) / HEM_X) ** 2)
 
 
+def side_seam(n=160):
+    """the right side seam from the armpit down to the hem (a waistband: in to it)"""
+    if not BAND:
+        return quad(AP_, [W / 2 + 0.25, (AP_[1] + LB) / 2], [HEM_X, LB], n)
+    yb = LB - HEM['h']
+    return np.concatenate([
+        quad(AP_, [W / 2 + 0.25, (AP_[1] + yb) / 2], [W / 2, yb - 1.4], n)[:-1],
+        cubic([W / 2, yb - 1.4], [W / 2, yb - 0.4], [HEM_X + 0.15, yb - 0.3], [HEM_X, yb + 0.7], 40)[:-1],
+        quad([HEM_X, yb + 0.7], [HEM_X + 0.05, (yb + LB) / 2], [HEM_X, LB], 40),
+    ])
+
+
 # the sleeves, the shoulders and the armholes
 if SLEEVE and SLEEVE['kind'] == 'short':
     SH = np.array(G['SH'], float)
@@ -134,11 +166,35 @@ if SLEEVE and SLEEVE['kind'] == 'short':
     HE = TE + HO * np.array([-math.sin(TH), math.cos(TH)])  # sleeve hem end
     ARMHOLE = quad(SH, [SH[0] - 1.6, (SH[1] + AP_[1]) / 2 - 1.0], AP_, 200)  # the set-in sleeve's seam
     XMAX = TE[0]
+elif SLEEVE and SLEEVE['kind'] == 'long':
+    SH = np.array(G['SH'], float)
+    TH = math.radians(SLEEVE['th'])
+    D_ = np.array([math.cos(TH), math.sin(TH)])  # down the sleeve
+    N_ = np.array([-math.sin(TH), math.cos(TH)])  # across it, inwards
+    CAPP = np.array(SLEEVE['cap'], float)
+    CAP = cubic(SH, SH + 4.5 * np.array([math.cos(0.33), math.sin(0.33)]), CAPP - 5.5 * D_, CAPP, 160)
+    CAP_LEN = float(np.linalg.norm(np.diff(CAP, axis=0), axis=1).sum())
+    TE = CAPP + (SLEEVE['len'] - CAP_LEN) * D_  # the cuff's outer end
+    HE = TE + SLEEVE['cuff_w'] * N_  # its inner end
+    FP = np.array(SLEEVE['F'], float)
+    ARMHOLE = quad(SH, [SH[0] - 1.6, (SH[1] + AP_[1]) / 2 - 1.0], AP_, 200)
+    XMAX = max(float(CAP[:, 0].max()), TE[0])
 else:
     # a tank top: a strap over the shoulder, then the armhole down to the side seam
     SE = np.array([NH + G['strap'], 0.55])  # the strap's outer end at the shoulder seam
     ARMHOLE = cubic(SE, [SE[0] + 0.3, 11.0], [SE[0] + 1.2, AP_[1] - 1.5], AP_, 240)
     XMAX = HEM_X
+if SLEEVE and SLEEVE['kind'] == 'long':
+    # the sleeve's inner edge: from the cuff up to F; J where it crosses the side seam
+    _inner = quad(HE, (HE + FP) / 2 + 0.5 * N_, FP, 400)
+    _side = side_seam(400)
+    _sx = np.interp(_inner[:, 1], _side[:, 1], _side[:, 0], left=np.nan, right=np.nan)
+    _j = int(np.nonzero(_inner[:, 0] <= _sx)[0][0])
+    J = _inner[_j]
+    INNER = _inner[:_j + 1]  # cuff -> J: the outline
+    FOLD = _inner[_j:][::-1]  # F -> J: lying on the body
+    # a thick cuff is narrower than the sleeve: the sleeve is gathered into it
+    PIN = SLEEVE.get('pinch', 0.0)
 FRAME_Y_TOP = -6.0
 FRAME_Y_BOT = LB + 6.0
 FRAME = max(2 * (XMAX + 4.5), FRAME_Y_BOT - FRAME_Y_TOP)
@@ -184,6 +240,24 @@ TEE_SLEEVE_FOLDS = {
 }
 
 
+# long sleeves: (side, (s, t) x3, height, width, lean); see garment_folds
+LONG_SLEEVE_FOLDS = {
+    True: [(1, (0.04, 0.70), (0.22, 0.58), (0.40, 0.50), 0.42, 1.10, 0.30),
+           (1, (0.42, 0.10), (0.48, 0.46), (0.54, 0.86), 0.30, 0.80, -0.25),
+           (1, (0.62, 0.14), (0.66, 0.50), (0.70, 0.84), 0.24, 0.70, 0.20),
+           (1, (0.79, 0.20), (0.81, 0.50), (0.84, 0.80), 0.18, 0.55, 0.00),
+           (-1, (0.06, 0.66), (0.26, 0.56), (0.44, 0.52), 0.38, 1.05, 0.25),
+           (-1, (0.47, 0.12), (0.52, 0.48), (0.57, 0.88), 0.28, 0.80, 0.25),
+           (-1, (0.70, 0.16), (0.73, 0.50), (0.76, 0.82), 0.22, 0.65, -0.20)],
+    False: [(1, (0.05, 0.68), (0.25, 0.57), (0.43, 0.50), 0.40, 1.10, -0.30),
+            (1, (0.45, 0.12), (0.50, 0.47), (0.55, 0.86), 0.28, 0.80, 0.25),
+            (1, (0.72, 0.16), (0.75, 0.50), (0.78, 0.82), 0.20, 0.60, 0.00),
+            (-1, (0.04, 0.70), (0.21, 0.58), (0.38, 0.50), 0.40, 1.05, 0.30),
+            (-1, (0.43, 0.10), (0.49, 0.46), (0.55, 0.86), 0.30, 0.80, -0.25),
+            (-1, (0.64, 0.14), (0.68, 0.50), (0.71, 0.84), 0.22, 0.70, 0.20)],
+}
+
+
 def garment_folds(front):
     sx, sy = W / TEE_W, LB / TEE_LB
     # a short body has fewer, lower folds
@@ -203,6 +277,23 @@ def garment_folds(front):
                 p = SH + a_ * k * d + b_ * (HO / 16.2) * n
                 q.append((sx_ * p[0], p[1]))
             out.append((q[0], q[1], q[2], rest[3], rest[4] * min(1, k), rest[5] * sx_))
+    if SLEEVE and SLEEVE['kind'] == 'long':
+        # in the sleeve's frame: s down it (0 at the cap's end .. 1 at the cuff), t across
+        # it (0 at the outer edge .. 1 at the inner one)
+        inner = np.concatenate([FOLD, INNER[::-1][1:]])  # F -> J -> the cuff
+        arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(inner, axis=0), axis=1))])
+
+        def at(sx_, s_, t_):
+            o = CAPP + s_ * (TE - CAPP)
+            k_ = np.interp(s_ * arc[-1], arc, np.arange(len(inner)))
+            i0 = int(min(k_, len(inner) - 2))
+            q = inner[i0] + (k_ - i0) * (inner[i0 + 1] - inner[i0])
+            p = (1 - t_) * o + t_ * q
+            return (sx_ * p[0], p[1])
+        for sx_, a, b, c, h, w, lean in LONG_SLEEVE_FOLDS[front]:
+            out.append((at(sx_, *a), at(sx_, *b), at(sx_, *c), h, w, lean * sx_))
+    if FLEECE:  # thick cloth: broader, softer folds
+        out = [(a, b, c, h * 1.2, w * 1.5, lean) for a, b, c, h, w, lean in out]
     return out
 
 
@@ -234,7 +325,38 @@ def fold_field(u, v, front, outline):
         z += 0.045 * (1 + np.sin(2 * math.pi * (u * math.cos(a) + v * math.sin(a)) / lam + r.uniform(0, 6.3)))
     dist = cKDTree(outline).query(pts)[0]
     fade = np.clip((dist - 0.4) / 3.0, 0, 1)
+    if BAND:  # the rib waistband lies flat
+        z *= np.clip((LB - HEM['h'] - 0.3 - v) / 1.5, 0, 1)
     return z * fade * fade * (3 - 2 * fade)
+
+
+def smooth(e0, e1, x):
+    t = np.clip((np.asarray(x, float) - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def lift_field(u, v):
+    """long sleeves: the sleeve lying on the body near the armpit (between its fold and the
+    body's edge under it) is two layers higher than the body (cm)"""
+    z = np.zeros(len(u))
+    if not (SLEEVE and SLEEVE['kind'] == 'long'):
+        return z
+    from scipy.spatial import cKDTree
+    fold = resample(FOLD, 0.05)
+    tan = np.gradient(fold, axis=0)
+    tan /= np.linalg.norm(tan, axis=1)[:, None]
+    nout = np.stack([tan[:, 1], -tan[:, 0]], 1)  # towards the sleeve
+    arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(fold, axis=0), axis=1))])
+    side = side_seam(400)
+    tree = cKDTree(fold)
+    for sx in (1, -1):
+        sel = (v > FP[1] - 4) & (v < J[1] + 2) & (u * sx > FP[0] - 4)
+        q = np.stack([u[sel] * sx, v[sel]], 1)
+        d, i = tree.query(q)
+        sgn = ((q - fold[i]) * nout[i]).sum(1)
+        edge = np.where(q[:, 1] < AP_[1], np.interp(q[:, 1], ARMHOLE[:, 1], ARMHOLE[:, 0]), np.interp(q[:, 1], side[:, 1], side[:, 0]))
+        z[sel] = 2.3 * GAP * smooth(0, 0.45, sgn) * smooth(-1.2, 0.8, edge - q[:, 0]) * smooth(0, 2.5, arc[i])
+    return z
 
 
 # ---------------------------------------------------------------- the pattern
@@ -254,6 +376,35 @@ def right_half(h):
             resample(quad(HE, [AP_[0] + 2.4, AP_[1] + 1.2], AP_), h * 0.6)[:-1],
             resample(quad(AP_, [W / 2 + 0.25, (AP_[1] + LB) / 2], [HEM_X, LB]), h * 0.6),
         ])
+        return [(top, True), (cuff, False), (side, True)]
+    if SLEEVE and SLEEVE['kind'] == 'long':
+        rib = SLEEVE['rib']
+        if PIN > 0:  # a thick cuff, narrower than the sleeve
+            Ro, Ri = TE - rib * D_, HE - rib * D_
+            k = int(np.nonzero(((INNER - HE) @ -D_) >= rib + 1.4)[0][0])
+            outer = np.concatenate([
+                resample([CAPP, Ro - 1.4 * D_], h * 0.6)[:-1],
+                resample(cubic(Ro - 1.4 * D_, Ro - 0.5 * D_, Ro + PIN * N_ - 0.5 * D_, Ro + PIN * N_ + 0.2 * D_, 40), h * 0.3)[:-1],
+                resample([Ro + PIN * N_ + 0.2 * D_, TE + PIN * N_], h * 0.6)])
+            inner = np.concatenate([
+                resample([HE - PIN * N_, Ri - PIN * N_ + 0.2 * D_], h * 0.6)[:-1],
+                resample(cubic(Ri - PIN * N_ + 0.2 * D_, Ri - PIN * N_ - 0.5 * D_, Ri - 0.5 * D_, INNER[k], 40), h * 0.3)[:-1],
+                resample(INNER[k:], h * 0.6)])
+            te, he = TE + PIN * N_, HE - PIN * N_
+        else:
+            outer = resample([CAPP, TE], h * 0.6)
+            inner = resample(INNER, h * 0.6)
+            te, he = TE, HE
+        top = np.concatenate([
+            start,
+            resample(quad([NH, 0], [(NH + SH[0]) / 2, SH[1] * 0.42], SH), h * 0.6)[:-1],
+            resample(CAP, h * 0.6)[:-1],
+            outer,
+        ])
+        cuff = resample([te, he], h * 0.6)[1:-1]
+        sd = side_seam(400)
+        sd = np.concatenate([[J], sd[sd[:, 1] > J[1] + 0.05]])
+        side = np.concatenate([inner[:-1], resample(sd, h * 0.6)])
         return [(top, True), (cuff, False), (side, True)]
     # tank top: strap, armhole (open, bound), side
     top = np.concatenate([start, resample(quad([NH, 0], [(NH + SE[0]) / 2, 0.2], SE), h * 0.5)])
@@ -309,8 +460,24 @@ def build_pattern(h):
         lat = np.stack([gx.ravel(), gy.ravel()], 1) + rng.uniform(-0.1, 0.1, (gx.size, 2)) * h
         lat = lat[inside(lat, bnd)]
         seam_in = seam[1:-1]
-        sa = np.concatenate([bnd, seam[:-1]])
-        sb = np.concatenate([np.roll(bnd, -1, 0), seam[1:]])
+        chains, extra = [], np.zeros((0, 2))
+        if SLEEVE and SLEEVE['kind'] == 'long':
+            # the sleeves' folds on the body: kept as edges (a crisp step), with rows of
+            # points beside them; they stop short of J, which is on the outline
+            f = resample(FOLD, 0.05)
+            arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(f, axis=0), axis=1))])
+            f = resample(f[arc < arc[-1] - 0.4], h * 0.5)
+            tn = np.gradient(f, axis=0)
+            tn /= np.linalg.norm(tn, axis=1)[:, None]
+            nout = np.stack([tn[:, 1], -tn[:, 0]], 1)
+            rows = np.concatenate([f[1:-1] + nout[1:-1] * o for o in (0.25, 0.55, -0.25)])
+            for sx in (1, -1):
+                chains.append(f * [sx, 1])
+                extra = np.concatenate([extra, rows * [sx, 1]])
+        sa = np.concatenate([bnd, seam[:-1]] + [c[:-1] for c in chains])
+        sb = np.concatenate([np.roll(bnd, -1, 0), seam[1:]] + [c[1:] for c in chains])
+        if len(extra):
+            extra = extra[inside(extra, bnd) & (seg_dist(extra, sa, sb) > 0.15 * h)]
         # a row of points along the outline, a third of the spacing in (kaos3d.py: even
         # triangles where the cloth rolls over the seams)
         tan = np.roll(bnd, -1, 0) - np.roll(bnd, 1, 0)
@@ -327,14 +494,20 @@ def build_pattern(h):
                 keep.append(q)
         row = np.array(keep)
         lat = lat[seg_dist(lat, sa, sb) > 0.7 * h]
-        verts = np.concatenate([bnd, seam_in, row, lat])
+        if len(extra):  # and away from the rows beside the folds
+            from scipy.spatial import cKDTree
+            lat = lat[cKDTree(extra).query(lat)[0] > 0.45 * h]
+        verts = np.concatenate([bnd, seam_in] + chains + [extra, row, lat])
         nb = len(bnd)
         edges = [(i, (i + 1) % nb) for i in range(nb)]
-        edges += [(nb + i, nb + i + 1) for i in range(len(seam_in) - 1)]
+        o = nb
+        for c in [seam_in] + chains:
+            edges += [(o + i, o + i + 1) for i in range(len(c) - 1)]
+            o += len(c)
         r = delaunay_2d_cdt([Vector(v) for v in verts], edges, [list(range(nb))], 1, 1e-6, True)
         out_v = np.array([[v.x, v.y] for v in r[0]])
         assert len(out_v) == len(verts) and np.allclose(out_v, verts), 'the triangulation moved points'
-        kind = np.concatenate([np.where(joined, 1, 0), np.full(len(seam_in), 2), np.full(len(row) + len(lat), 2)])
+        kind = np.concatenate([np.where(joined, 1, 0), np.full(len(verts) - nb, 2)])
         return verts, np.array(r[2]), kind, nb
 
     return triangulate, panel
@@ -358,6 +531,21 @@ def binding_test(p):
     t = cKDTree(np.concatenate([ARMHOLE, mirror(ARMHOLE)]))
     d = t.query(pts)[0]
     return (d < G['RIB']).reshape(p.shape[:-1])
+
+
+def band_test(p):
+    """in a rib band: the cuffs of long sleeves, a waistband?"""
+    p = np.asarray(p, float).reshape(-1, 2)
+    out = np.zeros(len(p), bool)
+    if BAND:
+        out |= p[:, 1] > LB - HEM['h']
+    if SLEEVE and SLEEVE['kind'] == 'long':
+        for sx in (1, -1):
+            q = p * [sx, 1]
+            a = (q - TE) @ D_  # 0 at the cuff's edge, < 0 up the sleeve
+            b = (q - TE) @ N_  # across it
+            out |= (a > -SLEEVE['rib']) & (a < 1.0) & (b > -PIN - 1.0) & (b < SLEEVE['cuff_w'] + PIN + 1.0)
+    return out
 
 
 ZB = 0.12
@@ -406,12 +594,62 @@ def detail_map(front, outside):
     c = (np.arange(n) + 0.5) / PXCM
     x, y = np.meshgrid(DX0 + c, DY0 + c)
     hgt = np.zeros_like(x)
-    # body hem
-    dh = hem_y(x) - y
-    body = np.abs(x) < HEM_X + 1
-    band = body & (dh > -0.5) & (dh < HEM['h'] + 0.6)
-    hgt[band] += band_detail(x[band], dh[band], outside, HEM['h'], HEM.get('twin', True))
-    if SLEEVE and SLEEVE['kind'] == 'short':
+    if BAND:
+        # a rib waistband: wales up and down, its seam, the body gathered into it
+        yb = LB - HEM['h']
+        z = (y > yb - 4.5) & (np.abs(x) < W / 2 + 1)
+        yy, xx = y[z], x[z]
+        db = hem_y(xx) - yy
+        inb = (yy > yb) & (db > -0.5)
+        v = np.where(inb, 0.2 * np.cos(2 * math.pi * xx / 0.24), 0)
+        v -= np.where(inb & (db < 0.45) & (db > 0), 0.3 * (1 - db / 0.45) ** 2, 0)
+        v -= 0.4 * gauss(yy - yb, 0.06)
+        g = (yy < yb) & (yy > yb - 4.5)
+        ph = 1.4 * np.sin(xx * 0.37) + 0.8 * np.sin(xx * 0.11 + 1.0)  # not quite even
+        v += np.where(g, 0.38 * np.cos(2 * math.pi * xx / 1.3 + ph) * np.exp(-(yb - yy) / 1.2), 0)
+        hgt[z] += v
+    else:
+        # body hem
+        dh = hem_y(x) - y
+        body = np.abs(x) < HEM_X + 1
+        band = body & (dh > -0.5) & (dh < HEM['h'] + 0.6)
+        hgt[band] += band_detail(x[band], dh[band], outside, HEM['h'], HEM.get('twin', True))
+    if SLEEVE and SLEEVE['kind'] == 'long':
+        rib = SLEEVE['rib']
+        for sx in (1, -1):
+            px = x * sx
+            a = (px - TE[0]) * D_[0] + (y - TE[1]) * D_[1]  # 0 at the cuff's edge, < 0 up the sleeve
+            b = (px - TE[0]) * N_[0] + (y - TE[1]) * N_[1]  # across
+            zone = (a > -rib - 3.5) & (a < 0.6) & (b > -PIN - 1.5) & (b < SLEEVE['cuff_w'] + PIN + 1.5)
+            aa, bb = -a[zone], b[zone]  # from the cuff's edge up the sleeve
+            cz = (aa < rib) & (aa > -0.5)
+            v = np.where(cz, 0.2 * np.cos(2 * math.pi * bb / 0.24), 0)  # the rib's wales along the sleeve
+            v -= np.where(cz & (aa < 0.4) & (aa > 0), 0.3 * (1 - aa / 0.4) ** 2, 0)  # its folded edge
+            v -= 0.4 * gauss(aa - rib, 0.06)  # the seam to the sleeve
+            if PIN > 0:  # the sleeve gathered into the cuff
+                gz = (aa > rib) & (aa < rib + 3.5)
+                v += np.where(gz, 0.3 * np.cos(2 * math.pi * bb / 1.15 + 0.7 * sx) * np.exp(-(aa - rib) / 1.0), 0)
+            hgt[zone] += v
+        if outside:
+            # the armhole seam down to the fold (below it lies under the sleeve)
+            arm = ARMHOLE[ARMHOLE[:, 1] <= FP[1] + 0.3]
+            fold = resample(FOLD, 0.05)
+            for sx in (1, -1):
+                curve = arm * np.array([sx, 1])
+                tree = cKDTree(curve)
+                near = (np.abs(x - sx * curve[:, 0].mean()) < 5) & (y > SH[1] - 2) & (y < FP[1] + 1.5)
+                dd, ii = tree.query(np.stack([x[near], y[near]], 1))
+                tang = np.gradient(curve, axis=0)[ii]
+                rel = np.stack([x[near], y[near]], 1) - curve[ii]
+                side = np.sign(rel[:, 0] * tang[:, 1] - rel[:, 1] * tang[:, 0]) * sx
+                fade = np.clip((FP[1] + 0.3 - y[near]) / 1.5, 0, 1)
+                hgt[near] += (-0.35 * gauss(dd, 0.05) + 0.12 * np.clip(1 - dd / 0.7, 0, 1) * (side < 0)) * fade
+                # the sleeve's fold lying on the body: a soft crease along it
+                curve = fold * np.array([sx, 1])
+                near = (np.abs(x - sx * curve[:, 0].mean()) < 6) & (y > FP[1] - 1) & (y < J[1] + 1)
+                dd, ii = cKDTree(curve).query(np.stack([x[near], y[near]], 1))
+                hgt[near] += -0.25 * gauss(dd, 0.09)
+    elif SLEEVE and SLEEVE['kind'] == 'short':
         for sx in (1, -1):
             px = x * sx
             dl = (HE - TE) / np.linalg.norm(HE - TE)
@@ -510,6 +748,10 @@ def plan():
         q = quad(p0, c, p1, 40)
         xs, ys = X(q)
         dr.line(list(zip(xs, ys)), fill=(150, 150, 60), width=1)
+    if SLEEVE and SLEEVE['kind'] == 'long':
+        for sx in (1, -1):
+            xs, ys = X(FOLD * [sx, 1])
+            dr.line(list(zip(xs, ys)), fill=(30, 150, 60), width=2)
     im.save(os.path.join(A.dir, f'plan_{A.garment}_{A.side}.png'))
     # the relief: the top layer's height over a grid (round edge at the joined seams,
     # folds, the detail map) shaded by a light from the upper left
@@ -523,7 +765,7 @@ def plan():
     pts = np.stack([gx[inside], gy[inside]], 1)
     dj = cKDTree(joined_pts).query(pts)[0]
     z = np.zeros((n, n))
-    z[inside] = ZJ + (ZT - ZJ) * round_edge(dj) + fold_field(pts[:, 0], pts[:, 1], TOP_FRONT, poly) * A.folds
+    z[inside] = ZJ + (ZT - ZJ) * round_edge(dj) + fold_field(pts[:, 0], pts[:, 1], TOP_FRONT, poly) * A.folds + lift_field(pts[:, 0], pts[:, 1])
     det = detail_map(TOP_FRONT, True)
     dz = ndimage.zoom(det, pk / PXCM, order=1)[:n, :n] / 10.0
     z = z + np.where(inside, dz[:n, :n] * 0.5, 0)
@@ -564,11 +806,11 @@ def shape():
     for f in tf:
         faces.append([tmap[i] for i in f])
         c = tv[f].mean(0)
-        part.append(1 if rib_test(TOP_FRONT, c) or binding_test(c[None])[0] else 0)
+        part.append(1 if rib_test(TOP_FRONT, c) or binding_test(c[None])[0] or band_test(c)[0] else 0)
     for f in bf:
         faces.append([bmap[i] for i in f])
         c = bv[f].mean(0)
-        part.append(3 if rib_test(not TOP_FRONT, c) or binding_test(c[None])[0] else 2)
+        part.append(3 if rib_test(not TOP_FRONT, c) or binding_test(c[None])[0] or band_test(c)[0] else 2)
     faces, part = np.array(faces), np.array(part)
     q = np.stack([pos[:, 0], -pos[:, 1]], 1)[faces]
     area = (q[:, 1, 0] - q[:, 0, 0]) * (q[:, 2, 1] - q[:, 0, 1]) - (q[:, 2, 0] - q[:, 0, 0]) * (q[:, 1, 1] - q[:, 0, 1])
@@ -655,6 +897,7 @@ def render():
     open_v = np.unique(edges[ecount == 1])
     rim = np.concatenate([np.nonzero(in_top & in_bot)[0], open_v[in_top[open_v]]])
     dz = fold_field(vuv[top, 0], vuv[top, 1], TOP_FRONT, vuv[rim]) * A.folds
+    dz += lift_field(vuv[top, 0], vuv[top, 1])
     vco[top, 2] += dz / 100
     me.vertices.foreach_set('co', vco.ravel())
     me.update()
